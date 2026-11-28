@@ -1,0 +1,94 @@
+/collision_editor_demo/collision_monitor:
+  ros__parameters:
+    base_frame_id: demo_base
+    odom_frame_id: demo_odom
+    cmd_vel_in_topic: /collision_editor_demo/input
+    cmd_vel_out_topic: /collision_editor_demo/filtered
+    enable_stamped_cmd_vel: true
+    state_topic: /collision_editor_demo/state
+    transform_tolerance: 0.1
+    source_timeout: 2.0
+    base_shift_correction: true
+    stop_pub_timeout: 1.0
+    polygons:
+    - StopZone
+    - SlowdownZone
+    - CircleZone
+    - VelocityZone
+    - ApproachZone
+    observation_sources:
+    - scan
+    StopZone:
+      type: polygon
+      action_type: stop
+      points: '[[0.5,0.3],[0.5,-0.3],[-0.4,-0.3],[-0.4,0.3]]'
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: /collision_editor_demo/stop
+    SlowdownZone:
+      type: polygon
+      action_type: slowdown
+      slowdown_ratio: 0.5
+      points: '[[0.8,0.5],[0.8,-0.5],[-0.5,-0.5],[-0.5,0.5]]'
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: /collision_editor_demo/slowdown
+    CircleZone:
+      type: circle
+      action_type: limit
+      radius: 0.8
+      linear_limit: 0.3
+      angular_limit: 0.5
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: /collision_editor_demo/circle
+    VelocityZone:
+      type: velocity_polygon
+      action_type: stop
+      holonomic: false
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: /collision_editor_demo/velocity
+      velocity_polygons:
+      - Forward
+      - Reverse
+      - Rotation
+      - Fallback
+      Forward:
+        linear_min: 0.05
+        linear_max: 1.0
+        theta_min: -1.0
+        theta_max: 1.0
+        points: '[[0.9,0.4],[0.9,-0.4],[-0.3,-0.4],[-0.3,0.4]]'
+      Reverse:
+        linear_min: -1.0
+        linear_max: -0.05
+        theta_min: -1.0
+        theta_max: 1.0
+        points: '[[0.3,0.4],[0.3,-0.4],[-0.9,-0.4],[-0.9,0.4]]'
+      Rotation:
+        linear_min: -0.05
+        linear_max: 0.05
+        theta_min: -2.0
+        theta_max: 2.0
+        points: '[[0.6,0.6],[0.6,-0.6],[-0.6,-0.6],[-0.6,0.6]]'
+      Fallback:
+        linear_min: -1.0
+        linear_max: 1.0
+        theta_min: -2.0
+        theta_max: 2.0
+        points: '[[0.6,0.4],[0.6,-0.4],[-0.6,-0.4],[-0.6,0.4]]'
+    ApproachZone:
+      type: polygon
+      action_type: approach
+      footprint_topic: /collision_editor_demo/footprint
+      time_before_collision: 2.0
+      simulation_time_step: 0.1
+      min_points: 4
+      visualize: true
+      polygon_pub_topic: /collision_editor_demo/approach
+    scan:
+      type: scan
+      topic: /collision_editor_demo/scan
+      enabled: true
+      source_timeout: 2.0

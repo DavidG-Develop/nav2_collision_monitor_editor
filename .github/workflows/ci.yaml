@@ -1,0 +1,79 @@
+name: ROS build and test
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - distro: jazzy
+            image: ros:jazzy-ros-base-noble
+            nav2_branch: jazzy
+          - distro: lyrical
+            image: ros:lyrical-ros-base-resolute
+            nav2_branch: lyrical
+          - distro: rolling
+            image: ros:rolling-ros-base-resolute
+            nav2_branch: main
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          path: ws/src/nav2_collision_monitor_editor
+      - name: Install build tools and rosdep
+        run: |
+          apt-get update
+          apt-get install -y python3-rosdep python3-colcon-common-extensions python3-vcstool xvfb xauth curl
+          rosdep init || test -f /etc/ros/rosdep/sources.list.d/20-default.list
+          rosdep update --rosdistro ${{ matrix.distro }}
+      - name: Resolve binary dependencies or fetch upstream Nav2
+        id: dependencies
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          if ! apt-cache show ros-${{ matrix.distro }}-nav2-collision-monitor > /dev/null 2>&1; then
+            mkdir -p ws/src/upstream_navigation2
+            curl --fail --location --retry 3 https://github.com/ros-navigation/navigation2/archive/refs/heads/${{ matrix.nav2_branch }}.tar.gz | tar xz --strip-components=1 -C ws/src/upstream_navigation2
+            echo "Building upstream Nav2 dependencies from source: ${{ matrix.nav2_branch }}"
+          fi
+          rosdep install --from-paths ws/src --ignore-src --rosdistro ${{ matrix.distro }} -r -y
+      - name: Build
+        working-directory: ws
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          colcon build --symlink-install --packages-up-to nav2_collision_monitor_editor --cmake-args -DCMAKE_EXPORT_COMPILE_COMMANDS=ON -DCMAKE_BUILD_TYPE=RelWithDebInfo
+      - name: Test including lint and plugin loading
+        if: ${{ !cancelled() }}
+        working-directory: ws
+        env:
+          AMENT_CPPCHECK_ALLOW_SLOW_VERSIONS: '1'
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          if test -f install/setup.bash; then source install/setup.bash; fi
+          editor_test_status=0
+          xvfb-run -a colcon test --packages-select nav2_collision_monitor_editor --return-code-on-test-failure --event-handlers console_direct+ || editor_test_status=$?
+          colcon test-result --verbose || editor_test_status=$?
+          exit "$editor_test_status"
+      - name: RViz initialization smoke test
+        working-directory: ws
+        env:
+          LIBGL_ALWAYS_SOFTWARE: '1'
+        run: |
+          source /opt/ros/${{ matrix.distro }}/setup.bash
+          source install/setup.bash
+          xvfb-run -a python3 src/nav2_collision_monitor_editor/test/rviz_smoke.py
+          xvfb-run -a python3 src/nav2_collision_monitor_editor/test/demo_smoke.py
+      - name: Upload logs (dependency/image errors are infrastructure failures)
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: logs-${{ matrix.distro }}
+          path: ws/log

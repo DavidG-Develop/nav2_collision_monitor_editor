@@ -1,0 +1,11 @@
+<library path="editor_plugins">
+  <class name="nav2_collision_monitor_editor/EditorPanel" type="nav2_collision_monitor_editor::EditorPanel" base_class_type="rviz_common::Panel">
+    <description>Native Collision Monitor draft editor and passive live monitor.</description>
+  </class>
+  <class name="nav2_collision_monitor_editor/EditorDisplay" type="nav2_collision_monitor_editor::EditorDisplay" base_class_type="rviz_common::Display">
+    <description>Draft zones, live zones, vertices and robot footprint overlays.</description>
+  </class>
+  <class name="nav2_collision_monitor_editor/EditorTool" type="nav2_collision_monitor_editor::EditorTool" base_class_type="rviz_common::Tool">
+    <description>Draw, select, drag, insert, remove, move and rotate zone geometry.</description>
+  </class>
+</library>
