@@ -9,6 +9,7 @@ find_package(rclcpp REQUIRED)
 find_package(rclcpp_components REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
+find_package(rosgraph_msgs REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(lifecycle_msgs REQUIRED)
 find_package(rcl_interfaces REQUIRED)
@@ -47,7 +48,7 @@ target_link_libraries(editor_core PUBLIC yaml-cpp::yaml-cpp Boost::headers)
 
 add_library(editor_ros SHARED src/ros/ros_interface.cpp)
 target_link_libraries(editor_ros PUBLIC editor_core rclcpp::rclcpp Threads::Threads
-  ${geometry_msgs_TARGETS} ${sensor_msgs_TARGETS} ${nav2_msgs_TARGETS}
+  ${geometry_msgs_TARGETS} ${sensor_msgs_TARGETS} ${rosgraph_msgs_TARGETS} ${nav2_msgs_TARGETS}
   ${lifecycle_msgs_TARGETS} ${rcl_interfaces_TARGETS})
 
 add_library(editor_plugins SHARED
@@ -55,6 +56,8 @@ add_library(editor_plugins SHARED
   include/${PROJECT_NAME}/editor_display.hpp include/${PROJECT_NAME}/editor_session.hpp
   src/widgets/editor_session.cpp src/widgets/editor_widgets.cpp
   src/rviz/editor_panel.cpp src/rviz/editor_display.cpp src/rviz/editor_tool.cpp)
+target_compile_definitions(editor_plugins PRIVATE
+  NAV2_EDITOR_BUILD_ROS_DISTRO="$ENV{ROS_DISTRO}")
 target_link_libraries(editor_plugins PUBLIC editor_ros rviz_common::rviz_common
   rviz_rendering::rviz_rendering pluginlib::pluginlib Qt${EDITOR_QT_MAJOR}::Widgets)
 pluginlib_export_plugin_description_file(rviz_common plugins.xml)
@@ -85,6 +88,7 @@ if(BUILD_TESTING)
   target_link_libraries(test_core editor_core)
   ament_add_gtest(test_ros test/test_ros.cpp TIMEOUT 90)
   target_link_libraries(test_ros editor_ros)
+  set_tests_properties(test_ros PROPERTIES ENVIRONMENT "ROS_DOMAIN_ID=194")
   ament_add_gtest(test_plugins test/test_plugins.cpp)
   target_link_libraries(test_plugins editor_plugins)
   set_tests_properties(test_plugins PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen")
@@ -97,6 +101,6 @@ if(BUILD_TESTING)
   ament_cpplint(FILTERS -legal/copyright)
 endif()
 ament_export_targets(export_editor HAS_LIBRARY_TARGET)
-ament_export_dependencies(rclcpp rclcpp_components geometry_msgs sensor_msgs nav2_msgs lifecycle_msgs
+ament_export_dependencies(rclcpp rclcpp_components geometry_msgs sensor_msgs rosgraph_msgs nav2_msgs lifecycle_msgs
   rcl_interfaces rviz_common rviz_rendering pluginlib yaml_cpp_vendor yaml-cpp Boost Threads)
 ament_package()

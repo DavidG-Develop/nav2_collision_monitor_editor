@@ -3,6 +3,7 @@
 #include <memory>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 #include "OgreManualObject.h"
 #include "OgreMaterialManager.h"
@@ -10,6 +11,7 @@
 #include "OgreSceneNode.h"
 #include "OgreTechnique.h"
 #include "QTimer"
+#include "QPointer"
 #include "QUuid"
 #include "nav2_collision_monitor_editor/editor_session.hpp"
 #include "nav2_collision_monitor_editor/polygon_geometry.hpp"
@@ -18,6 +20,7 @@
 #include "rviz_common/frame_manager_iface.hpp"
 #include "rviz_common/properties/status_property.hpp"
 #include "rviz_common/properties/string_property.hpp"
+#include "rviz_common/properties/bool_property.hpp"
 #include "rviz_rendering/objects/movable_text.hpp"
 
 
@@ -26,13 +29,27 @@ namespace nav2_collision_monitor_editor
 struct EditorDisplay::Impl
 {
   rviz_common::properties::StringProperty *session_id;
-  QTimer timer;
+  rviz_common::properties::BoolProperty *show_labels, *show_fills, *show_live;
+  QTimer timer, interaction_timer;
+  QPointer<EditorSession> bound_session;
+  QMetaObject::Connection preview_connection, change_connection;
   Ogre::SceneManager *manager{nullptr};
   Ogre::ManualObject *object{nullptr};
   Ogre::SceneNode *root{nullptr};
   Ogre::MaterialPtr material;
   std::vector<std::unique_ptr<rviz_rendering::MovableText>> labels;
   std::vector<Ogre::SceneNode *> label_nodes;
+  std::size_t next_label{0};
+  std::size_t origin_revision{std::numeric_limits<std::size_t>::max()};
+  std::map<std::string, std::string> geometry_origins;
+  void beginFrame()
+  {
+    next_label = 0;
+    for (auto *node : label_nodes) {
+      node->setVisible(false);
+    }
+    object->clear();
+  }
   void clear()
   {
     for (auto *node : label_nodes) {
@@ -48,6 +65,7 @@ struct EditorDisplay::Impl
   ~Impl()
   {
     timer.stop();
+    interaction_timer.stop();
     clear();
     if (object) {
       root->detachObject(object);
@@ -64,7 +82,16 @@ EditorDisplay::EditorDisplay()
   impl_->session_id = new rviz_common::properties::StringProperty(
       "Session", "", "Panel session ID. Empty binds only when exactly one editor panel exists.",
       this);
+  impl_->show_labels = new rviz_common::properties::BoolProperty(
+    "Labels", true, "Polygon names. Text objects are reused between updates.", this);
+  impl_->show_fills = new rviz_common::properties::BoolProperty(
+    "Filled polygons", false, "Optional polygon triangulation and transparent fills.", this);
+  impl_->show_live = new rviz_common::properties::BoolProperty(
+    "Live overlays", false, "Overlay live published zones and robot footprint.", this);
   connect(&impl_->timer, &QTimer::timeout, this, [this]() {render();});
+  impl_->interaction_timer.setSingleShot(true);
+  impl_->interaction_timer.setInterval(16);
+  connect(&impl_->interaction_timer, &QTimer::timeout, this, [this]() {render();});
 }
 EditorDisplay::~EditorDisplay() = default;
 void EditorDisplay::onInitialize()
@@ -88,12 +115,13 @@ void EditorDisplay::onInitialize()
 }
 void EditorDisplay::onEnable()
 {
-  impl_->timer.start(100);
+  impl_->timer.start(250);
   render();
 }
 void EditorDisplay::onDisable()
 {
   impl_->timer.stop();
+  impl_->interaction_timer.stop();
   impl_->clear();
 }
 void EditorDisplay::reset()
@@ -106,7 +134,7 @@ void EditorDisplay::render()
   if (!impl_->object || !isEnabled()) {
     return;
   }
-  impl_->clear();
+  impl_->beginFrame();
   clearStatuses();
   auto *session = findSession(context_, impl_->session_id->getString());
   using Status = rviz_common::properties::StatusProperty;
@@ -115,10 +143,23 @@ void EditorDisplay::render()
               "No unique editor session; set Session property to a panel ID.");
     return;
   }
+  if (impl_->bound_session != session) {
+    QObject::disconnect(impl_->preview_connection);
+    QObject::disconnect(impl_->change_connection);
+    impl_->bound_session = session;
+    impl_->origin_revision = std::numeric_limits<std::size_t>::max();
+    auto schedule = [this]() {
+        if (isEnabled() && !impl_->interaction_timer.isActive()) {
+          impl_->interaction_timer.start();
+        }
+      };
+    impl_->preview_connection = connect(session, &EditorSession::previewChanged, this, schedule);
+    impl_->change_connection = connect(session, &EditorSession::changed, this, schedule);
+  }
   setStatus(Status::Ok, "Session", session->id);
   auto draw = [&](const Polygon & points, const std::string & frame, QColor color,
     const std::string & label, bool fill, bool vertices,
-    rclcpp::Time stamp = rclcpp::Time(0, 0, RCL_ROS_TIME))
+    rclcpp::Time stamp = rclcpp::Time(0, 0, RCL_ROS_TIME), bool dashed = false)
     {
       if (points.empty()) {
         return;
@@ -147,15 +188,37 @@ void EditorDisplay::render()
           point.z + 0.02));
           impl_->object->colour(color.redF(), color.greenF(), color.blueF(), alpha);
         };
-      impl_->object->begin(impl_->material->getName(), Ogre::RenderOperation::OT_LINE_STRIP);
-      for (auto point : points) {
-        vertex(point, 1.0);
+      if (dashed) {
+        impl_->object->begin(impl_->material->getName(), Ogre::RenderOperation::OT_LINE_LIST);
+        const auto limit = std::max<std::size_t>(1,
+          std::min<std::size_t>(32, 2048 / points.size()));
+        for (std::size_t edge = 0; edge < points.size(); ++edge) {
+          const auto a = points[edge], b = points[(edge + 1) % points.size()];
+          const auto count = static_cast<std::size_t>(std::min<double>(limit,
+            std::max(1.0, std::ceil(std::hypot(b.x - a.x, b.y - a.y) / 0.08))));
+          for (std::size_t dash = 0; dash < count; ++dash) {
+            for (double fraction : {static_cast<double>(dash) / count,
+                (static_cast<double>(dash) + 0.55) / count})
+            {
+              vertex({a.x + (b.x - a.x) * fraction, a.y + (b.y - a.y) * fraction,
+                  a.z + (b.z - a.z) * fraction}, 0.65);
+            }
+          }
+        }
+        impl_->object->end();
+      } else {
+        impl_->object->begin(impl_->material->getName(), Ogre::RenderOperation::OT_LINE_STRIP);
+        for (auto point : points) {
+          vertex(point, 1.0);
+        }
+        if (points.size() > 1) {
+          vertex(points.front(), 1.0);
+        }
+        impl_->object->end();
       }
-      if (points.size() > 1) {
-        vertex(points.front(), 1.0);
-      }
-      impl_->object->end();
-      if (fill && points.size() <= 512) {
+      if (fill && !session->preview_geometry && impl_->show_fills->getBool() &&
+        points.size() <= 512)
+      {
         auto triangles = triangulate(points);
         if (!triangles.empty()) {
           impl_->object->begin(impl_->material->getName(), Ogre::RenderOperation::OT_TRIANGLE_LIST);
@@ -180,26 +243,54 @@ void EditorDisplay::render()
         }
         impl_->object->end();
       }
-      if (!label.empty()) {
-        auto text = std::make_unique<rviz_rendering::MovableText>(
-          label, "Liberation Sans", 0.09,
+      if (impl_->show_labels->getBool() && !label.empty()) {
+        const auto index = impl_->next_label++;
+        if (index == impl_->labels.size()) {
+          auto text = std::make_unique<rviz_rendering::MovableText>(
+            label, "Liberation Sans", 0.09,
+            Ogre::ColourValue(color.redF(), color.greenF(), color.blueF()));
+          auto *label_node = scene_node_->createChildSceneNode();
+          label_node->attachObject(text.get());
+          impl_->label_nodes.push_back(label_node);
+          impl_->labels.push_back(std::move(text));
+        }
+        auto *node = impl_->label_nodes[index];
+        if (impl_->labels[index]->getCaption() != label) {
+          impl_->labels[index]->setCaption(label);
+        }
+        impl_->labels[index]->setColor(
           Ogre::ColourValue(color.redF(), color.greenF(), color.blueF()));
-        auto *node = scene_node_->createChildSceneNode();
+        node->setVisible(true);
         auto bounds = boundingRectangle(points);
         const auto label_position = bounds.size() == 4 ? bounds[3] : points.front();
         node->setPosition(position + rotation * Ogre::Vector3(label_position.x, label_position.y,
           0.15));
-        node->attachObject(text.get());
-        impl_->label_nodes.push_back(node);
-        impl_->labels.push_back(std::move(text));
       }
     };
   try {
+    if (impl_->origin_revision != session->revision) {
+      impl_->geometry_origins.clear();
+      for (const auto & name : identifiers(session->draft.parameters(), "polygons")) {
+        impl_->geometry_origins[name] = session->geometryOrigin(name);
+      }
+      impl_->origin_revision = session->revision;
+    }
     for (const auto & name : identifiers(session->draft.parameters(), "polygons")) {
-      auto zone = parameter(session->draft.parameters(), name);
+      auto zone = session->zoneParameters(name);
       Polygon points;
       const auto type = stringValue(zone, "type");
-      if (type == "velocity_polygon") {
+      const bool approach = session->usesApproachFootprint(name);
+      if (approach) {
+        const auto found = session->approach_geometry.find(name);
+        if (found != session->approach_geometry.end()) {
+          points = found->second;
+        } else {
+          const auto detail = session->approach_status.find(name);
+          setStatus(Status::Warn, "Footprint: " + QString::fromStdString(name),
+            detail == session->approach_status.end() ? "Waiting for approach footprint" :
+            QString::fromStdString(detail->second));
+        }
+      } else if (type == "velocity_polygon") {
         auto selection = evaluateVelocity(zone, session->velocity, session->draft.target,
                                           session->previous_selection[name]);
         if (selection.selected) {
@@ -220,19 +311,41 @@ void EditorDisplay::render()
       if (!boolValue(zone, "enabled", true)) {
         color = QColor(120, 120, 120);
       }
-      draw(points, session->baseFrame(), color, "DRAFT " + name, true, session->zone == name);
+      draw(points, session->baseFrame(), color,
+          impl_->geometry_origins[name] + " " + name +
+        (approach ? " [footprint topic]" : type == "velocity_polygon" ? " [velocity preview]" : ""),
+          true, session->zone == name && !approach);
       if (session->zone == name && type == "velocity_polygon" && !session->subpolygon.empty()) {
         draw(session->geometry(), session->baseFrame(), QColor(240, 240, 240),
           "EDIT " + name + "/" + session->subpolygon, false, true);
       }
     }
-    for (const auto & entry : session->live.polygons) {
-      draw(entry.second.points, entry.second.frame, QColor(50, 240, 190), "LIVE " + entry.first,
-           false, false, entry.second.stamp);
+    if (session->show_approach_preview) {
+      for (const auto & name : identifiers(session->draft.parameters(), "polygons")) {
+        try {
+          const auto poses = session->approachPreview(name);
+          for (std::size_t i = 0; i < poses.size(); ++i) {
+            const auto label = i + 1 == poses.size() ? "APPROACH MOTION PREVIEW " + name +
+              (session->approach_use_live_velocity ? " [live input]" : " [simulated velocity]") :
+              "";
+            draw(poses[i], session->baseFrame(), QColor(100, 175, 255), label, false, false,
+              rclcpp::Time(0, 0, RCL_ROS_TIME), true);
+          }
+        } catch (const std::exception & e) {
+          setStatus(Status::Warn, "Approach preview: " + QString::fromStdString(name), e.what());
+        }
+      }
     }
-    if (session->live.footprint) {
+    if (impl_->show_live->getBool()) {
+      for (const auto & entry : session->live.polygons) {
+        draw(entry.second.points, entry.second.frame, QColor(50, 240, 190),
+          "LIVE PUBLISHED " + entry.first,
+           false, false, entry.second.stamp);
+      }
+    }
+    if (session->live.footprint && session->manual_footprint.empty()) {
       draw(session->live.footprint->points, session->live.footprint->frame, QColor(180, 100, 240),
-           "ROBOT footprint", false, false, session->live.footprint->stamp);
+        "ROBOT footprint", false, false, session->live.footprint->stamp);
     }
     draw(session->manual_footprint, session->baseFrame(), QColor(180, 100, 240),
          "MANUAL footprint", false, false);

@@ -10,16 +10,22 @@
 #include "QColorDialog"
 #include "QComboBox"
 #include "QDoubleSpinBox"
+#include "QDialog"
+#include "QDialogButtonBox"
+#include "QMenu"
+#include "QToolButton"
 #include "QFileDialog"
 #include "QFormLayout"
 #include "QHeaderView"
 #include "QLabel"
 #include "QLineEdit"
+#include "QAbstractItemView"
 #include "QListWidget"
 #include "QMessageBox"
 #include "QPlainTextEdit"
 #include "QPushButton"
 #include "QScrollArea"
+#include "QScreen"
 #include "QSignalBlocker"
 #include "QSplitter"
 #include "QTabWidget"
@@ -61,6 +67,17 @@ QVBoxLayout * tab(QTabWidget *tabs, const QString & name)
   tabs->addTab(scroll, name);
   return layout;
 }
+void fitInitialEditorSize(QDialog *dialog)
+{
+  const auto available = dialog->screen() ?
+    dialog->screen()->availableGeometry().size() : QSize(1280, 800);
+  const auto limit = (available - QSize(40, 60)).expandedTo(QSize(240, 240));
+  const auto metrics = dialog->fontMetrics();
+  const QSize preferred(std::max(800, metrics.horizontalAdvance('M') * 72),
+    std::max(600, metrics.height() * 24));
+  dialog->setMinimumSize(QSize(640, 480).boundedTo(limit));
+  dialog->resize(preferred.boundedTo(limit));
+}
 std::string uniqueName(const YAML::Node & p, const std::string & prefix)
 {
   for (int i = 1;; ++i) {
@@ -87,22 +104,34 @@ struct EditorPanel::Impl
   std::unique_ptr<RosInterface> ros;
   QTimer poll;
   QTabWidget *tabs;
-  QComboBox *nodes, *target, *sections, *footprint_topic, *source_topics;
-  QLineEdit *session_id, *name;
-  QLabel *status, *message;
-  QTreeWidget *zones;
+  QComboBox *nodes, *sections, *footprint_topic;
+  QLineEdit *session_id, *name, *source_name;
+  QLabel *status, *message, *configuration_status, *footprint_status;
+  QDialog *zone_dialog, *node_dialog, *source_dialog, *live_dialog;
+  QPlainTextEdit *connection_details;
+  QTreeWidget *zones, *configuration_tree;
   QListWidget *sources, *validation;
   ParameterTable *node_properties, *zone_properties, *source_properties;
   GeometryWidget *geometry;
+  FootprintPreview *footprint_preview;
   VelocityWidget *velocity;
-  QPlainTextEdit *live_text, *diff, *raw, *manual_footprint;
+  QPlainTextEdit *live_text, *live_details, *diff, *raw, *manual_footprint;
   QTableWidget *overrides;
-  QCheckBox *snap, *origin;
+  QCheckBox *snap, *origin, *live_enabled, *show_information;
+  QLabel *validation_summary, *source_error, *zone_error;
+  std::vector<ValidationResult> validation_results;
   QDoubleSpinBox *grid, *opacity;
-  std::string source;
-  bool refresh_queued{false}, want_draft_read{false};
+  std::string source, editing_source_name, editing_zone_range;
+  YAML::Node source_working, source_original;
+  KeyPath source_edit_section;
+  bool source_editing{false}, adding_source{false}, source_dialog_sized{false},
+  zone_dialog_sized{false};
+  bool refresh_queued{false}, want_draft_read{false}, find_node{true};
+  bool preview_refresh_queued{false};
   std::size_t applied_revision{0};
-  QString pending_node, initial_file;
+  QString pending_node{"/collision_monitor"}, initial_file, overlay_footprint_topic;
+  bool showing_approach_topic{false};
+  std::string ui_configuration, ui_zone, ui_subpolygon;
 
   explicit Impl(EditorPanel *owner)
   : panel(owner), poll(owner)
@@ -114,11 +143,10 @@ struct EditorPanel::Impl
     session_id->setReadOnly(true);
     session_id->setToolTip(
         "Use this ID in the Display and Tool Session properties when multiple panels are open.");
-    layout->addWidget(new QLabel("Collision Monitor Editor — local draft", owner));
-    layout->addWidget(session_id);
-    target = new QComboBox(owner);
-    target->addItems({"Jazzy", "Lyrical", "Rolling"});
-    layout->addWidget(target);
+    configuration_status = new QLabel(owner);
+    configuration_status->setObjectName("configurationOrigin");
+    configuration_status->setWordWrap(true);
+    layout->addWidget(configuration_status);
     status = new QLabel("Offline", owner);
     status->setWordWrap(true);
     layout->addWidget(status);
@@ -128,16 +156,27 @@ struct EditorPanel::Impl
     connection();
     zoneTab();
     velocity = new VelocityWidget(session, owner);
-    auto *vlayout = tab(tabs, "Velocity Preview");
+    auto *vlayout = tab(tabs, "Velocity");
     vlayout->addWidget(velocity);
     sourceTab();
     liveTab();
-    auto *checks = tab(tabs, "Validation");
+    QObject::connect(tabs, &QTabWidget::currentChanged, owner, [this](int index) {
+        if (index == 2) {
+          velocity->refresh();
+        }
+    });
+    auto *checks = tab(tabs, "Checks");
     action(checks, "Validate draft", owner, [this]() {validateDraft();});
     auto *note = new QLabel(
         "Validation checks configuration consistency. It does not establish robot safety.");
     note->setWordWrap(true);
     checks->addWidget(note);
+    validation_summary = new QLabel(owner);
+    checks->addWidget(validation_summary);
+    show_information = new QCheckBox("Show informational messages", owner);
+    checks->addWidget(show_information);
+    QObject::connect(show_information, &QCheckBox::toggled, owner,
+      [this](bool) {renderValidation();});
     validation = new QListWidget(owner);
     validation->setWordWrap(true);
     checks->addWidget(validation);
@@ -164,12 +203,6 @@ struct EditorPanel::Impl
     message = new QLabel(owner);
     message->setWordWrap(true);
     layout->addWidget(message);
-    QObject::connect(target, qOverload<int>(&QComboBox::currentIndexChanged), owner,
-      [this](int index) {
-        session->edit("Change target", [index](Configuration & c) {
-          c.target = static_cast<Distribution>(index);
-                       });
-                     });
     QObject::connect(session, &EditorSession::changed, owner, [this]() {
         if (refresh_queued) {
           return;
@@ -177,9 +210,36 @@ struct EditorPanel::Impl
         refresh_queued = true;
         QTimer::singleShot(0, panel, [this]() {
           refresh_queued = false;
-          refresh();
+          const auto configuration = session->draft.serialize();
+          if (configuration != ui_configuration || session->zone != ui_zone ||
+          session->subpolygon != ui_subpolygon)
+          {
+            refresh();
+          } else {
+            updateOrigin();
+            if (tabs->currentIndex() == 2) {
+              velocity->refresh();
+            }
+          }
           Q_EMIT panel->configChanged();
       });
+    });
+    QObject::connect(session, &EditorSession::previewChanged, owner, [this]() {
+        if (!geometry->isVisible() || preview_refresh_queued) {
+          return;
+        }
+        preview_refresh_queued = true;
+        QTimer::singleShot(100, panel, [this]() {
+          preview_refresh_queued = false;
+          if (geometry->isVisible()) {
+            geometry->refresh();
+          }
+        });
+    });
+    QObject::connect(session, &EditorSession::zoneEditChanged, owner, [this]() {
+        QTimer::singleShot(0, panel, [this]() {
+          if (!session->editingZone().empty()) {refresh();}
+        });
     });
     QObject::connect(&poll, &QTimer::timeout, owner, [this]() {monitor();});
     refresh();
@@ -198,6 +258,38 @@ struct EditorPanel::Impl
       message->setText(QString::fromUtf8(e.what()));
     }
   }
+  void updateOrigin()
+  {
+    const auto origin = session->geometryOrigin();
+    const QString text = origin == "LOADED" ? "Loaded from node · unchanged" :
+      origin == "LOCAL" ? "Local configuration" : "Modified locally · not applied";
+    configuration_status->setText(text);
+    configuration_status->setToolTip(QString::fromStdString(session->configurationStatus()));
+  }
+  void openZoneEditor()
+  {
+    if (session->zone.empty()) {
+      return;
+    }
+    if (session->editingZone().empty()) {
+      session->beginZoneEdit(session->zone);
+      editing_zone_range = session->subpolygon;
+      name->setText(QString::fromStdString(editing_zone_range.empty() ? session->zone :
+          editing_zone_range));
+      zone_error->clear();
+    } else {
+      session->zone = session->editingZone();
+      session->subpolygon = editing_zone_range;
+    }
+    refresh();
+    if (!zone_dialog_sized) {
+      fitInitialEditorSize(zone_dialog);
+      zone_dialog_sized = true;
+    }
+    zone_dialog->show();
+    zone_dialog->raise();
+    zone_dialog->activateWindow();
+  }
   bool confirmReplace(const QString & what)
   {
     return session->history.isClean() ||
@@ -212,12 +304,19 @@ struct EditorPanel::Impl
     auto *row = new QHBoxLayout;
     layout->addLayout(row);
     nodes = new QComboBox(panel);
+    nodes->setObjectName("monitorNode");
     nodes->setEditable(true);
+    nodes->setEditText(pending_node);
+    nodes->setCompleter(nullptr);
+    QObject::connect(nodes->lineEdit(), &QLineEdit::textEdited, panel,
+      [this](const QString &) {find_node = false;});
     nodes->setInsertPolicy(QComboBox::NoInsert);
     nodes->setToolTip(
-        "Manual fully qualified node name or discovered candidate; node name is not assumed.");
+        "Refresh finds collision_monitor in any namespace and probes custom names by parameters. "
+        "Type a fully qualified name to select a node manually.");
     row->addWidget(nodes, 1);
     action(row, "↻", panel, [this]() {
+        find_node = true;
         if (ros) {
           ros->refresh();
         }
@@ -247,6 +346,49 @@ struct EditorPanel::Impl
         "and parameter capabilities come from the selected node.");
     note->setWordWrap(true);
     layout->addWidget(note);
+    connection_details = new QPlainTextEdit(panel);
+    connection_details->setReadOnly(true);
+    connection_details->setObjectName("connectionDetails");
+    connection_details->setMaximumHeight(120);
+    connection_details->hide();
+    auto *details_button = new QPushButton("Connection details…", panel);
+    layout->addWidget(details_button);
+    layout->addWidget(connection_details);
+    QObject::connect(details_button, &QPushButton::clicked, panel, [this]() {
+        connection_details->setVisible(connection_details->isHidden());
+    });
+    node_dialog = new QDialog(panel);
+    node_dialog->setObjectName("nodeSettingsDialog");
+    node_dialog->setWindowTitle("Node settings · local configuration");
+    node_dialog->resize(640, 560);
+    auto *node_layout = new QVBoxLayout(node_dialog);
+    auto *preferences = new QFormLayout;
+    preferences->addRow("Editor session ID", session_id);
+    node_layout->addLayout(preferences);
+    action(layout, "Node settings…", panel, [this]() {
+        node_dialog->show();
+        node_dialog->raise();
+    });
+    auto *connection_layout = layout;
+    auto *settings_tabs = new QTabWidget(node_dialog);
+    node_layout->addWidget(settings_tabs, 1);
+    layout = tab(settings_tabs, "Parameters");
+    configuration_tree = new QTreeWidget(node_dialog);
+    configuration_tree->setObjectName("configurationTree");
+    configuration_tree->setToolTip("Double-click a zone, source, or parameter to edit it.");
+    configuration_tree->setHeaderLabels({"Configuration", "Value / type"});
+    configuration_tree->header()->setSectionResizeMode(0, QHeaderView::ResizeToContents);
+    configuration_tree->header()->setSectionResizeMode(1, QHeaderView::Stretch);
+    auto *tree_layout = tab(settings_tabs, "Zones and sources");
+    tree_layout->addWidget(configuration_tree);
+    QObject::connect(configuration_tree, &QTreeWidget::itemDoubleClicked, panel,
+      [this](QTreeWidgetItem *item, int) {
+        const auto path = item->data(0, Qt::UserRole).toString();
+        if (!path.isEmpty()) {
+          node_dialog->hide();
+          navigate(path.toStdString());
+        }
+      });
     sections = new QComboBox(panel);
     layout->addWidget(sections);
     QObject::connect(
@@ -265,6 +407,7 @@ struct EditorPanel::Impl
             [&](Configuration & c) {setParameter(c.parameters(), key, value);});
       });
       };
+    layout = tab(settings_tabs, "Advanced YAML");
     raw = new QPlainTextEdit(panel);
     raw->setPlaceholderText("Selected native ros__parameters YAML, including unknown fields");
     raw->setMinimumHeight(140);
@@ -284,17 +427,20 @@ struct EditorPanel::Impl
         });
       });
     });
-    layout->addStretch();
+    auto *close = new QDialogButtonBox(QDialogButtonBox::Close, node_dialog);
+    node_layout->addWidget(close);
+    QObject::connect(close, &QDialogButtonBox::rejected, node_dialog, &QDialog::hide);
+    connection_layout->addStretch();
   }
   void zoneTab()
   {
     auto *layout = tab(tabs, "Zones");
     zones = new QTreeWidget(panel);
-    zones->setHeaderLabels({"Draft zone / velocity range", "Action"});
-    zones->setMinimumHeight(140);
+    zones->setHeaderLabels({"Configured zone / velocity range", "Action"});
+    zones->setMinimumHeight(180);
     zones->header()->setSectionResizeMode(0, QHeaderView::Stretch);
     zones->header()->setSectionResizeMode(1, QHeaderView::ResizeToContents);
-    layout->addWidget(zones);
+    layout->addWidget(zones, 1);
     QObject::connect(zones, &QTreeWidget::currentItemChanged, panel,
       [this](QTreeWidgetItem *item, QTreeWidgetItem *) {
         if (!item) {
@@ -323,21 +469,51 @@ struct EditorPanel::Impl
     zone_type->addItems({"polygon", "circle", "velocity_polygon"});
     addrow->addWidget(zone_type);
     action(addrow, "+ Zone", panel,
-      [this, zone_type]() {addZone(zone_type->currentText().toStdString());});
+      [this, zone_type]() {
+        addZone(zone_type->currentText().toStdString());
+        })->setObjectName("addZoneButton");
     auto *manage = new QHBoxLayout;
     layout->addLayout(manage);
-    action(manage, "+ Range", panel, [this]() {addRange();});
-    action(manage, "Duplicate", panel, [this]() {manageSelected("duplicate");});
-    action(manage, "Delete", panel, [this]() {manageSelected("delete");});
-    action(manage, "↑", panel, [this]() {manageSelected("up");});
-    action(manage, "↓", panel, [this]() {manageSelected("down");});
+    auto *edit_button = action(manage, "Edit…", panel, [this]() {openZoneEditor();});
+    edit_button->setObjectName("editZoneButton");
+    QObject::connect(zones, &QTreeWidget::itemDoubleClicked, panel,
+      [this](QTreeWidgetItem *, int) {openZoneEditor();});
+    auto *more = new QToolButton(panel);
+    more->setText("More");
+    more->setObjectName("zoneMoreActions");
+    more->setPopupMode(QToolButton::InstantPopup);
+    auto *menu = new QMenu(more);
+    auto add_command = [&](const QString & label, const std::string & operation) {
+        auto *command = menu->addAction(label);
+        QObject::connect(command, &QAction::triggered, panel,
+          [this, operation]() {manageSelected(operation);});
+      };
+    auto *range = menu->addAction("Add velocity range");
+    QObject::connect(range, &QAction::triggered, panel, [this]() {addRange();});
+    add_command("Duplicate", "duplicate");
+    add_command("Delete", "delete");
+    menu->addSeparator();
+    add_command("Move up", "up");
+    add_command("Move down", "down");
+    more->setMenu(menu);
+    manage->addWidget(more);
+    zone_dialog = new QDialog(panel);
+    zone_dialog->setObjectName("zoneEditorDialog");
+    zone_dialog->setSizeGripEnabled(true);
+    auto *editor_layout = new QVBoxLayout(zone_dialog);
+    auto *hint =
+      new QLabel("Save changes keeps the zone configuration; Cancel discards pending edits.",
+        zone_dialog);
+    hint->setWordWrap(true);
+    editor_layout->addWidget(hint);
     auto *rename = new QHBoxLayout;
-    layout->addLayout(rename);
+    editor_layout->addLayout(rename);
+    rename->addWidget(new QLabel("Name", zone_dialog));
     name = new QLineEdit(panel);
+    name->setObjectName("zoneName");
     rename->addWidget(name);
-    action(rename, "Rename", panel, [this]() {manageSelected("rename");});
-    auto *details = new QTabWidget(panel);
-    layout->addWidget(details);
+    auto *details = new QTabWidget(zone_dialog);
+    editor_layout->addWidget(details, 1);
     auto *properties_layout = tab(details, "Properties");
     auto *geometry_layout = tab(details, "Geometry");
     auto *footprint_layout = tab(details, "Footprint");
@@ -392,10 +568,13 @@ struct EditorPanel::Impl
                      });
     zone_properties = new ParameterTable(panel);
     properties_layout->addWidget(zone_properties);
+    zone_properties->options = [this](const Field & field) {
+        return field.key == "sources_names" ? identifiers(session->draft.parameters(),
+          "observation_sources") : std::vector<std::string>{};
+      };
     zone_properties->edited = [this](const std::string & key, const YAML::Node & value) {
         guard([&]() {
-            session->edit("Edit zone parameter", [&](Configuration & c) {
-              auto zone = parameter(c.parameters(), session->zone);
+            session->editZone("Edit zone parameter", [&](YAML::Node zone) {
               if (!session->subpolygon.empty()) {
                 zone.reset(parameter(zone, session->subpolygon));
               }
@@ -407,13 +586,40 @@ struct EditorPanel::Impl
     geometry_layout->addWidget(geometry);
     footprint_topic = new QComboBox(panel);
     footprint_topic->setEditable(true);
+    footprint_topic->setObjectName("footprintTopic");
+    footprint_preview = new FootprintPreview(session, panel);
+    footprint_layout->addWidget(footprint_preview);
+    footprint_status = new QLabel(panel);
+    footprint_status->setWordWrap(true);
+    footprint_status->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
+    footprint_layout->addWidget(footprint_status);
+    auto update_approach_topic = [this]() {
+        if (session->usesApproachFootprint(session->zone)) {
+          const auto topic = footprint_topic->currentText().trimmed().toStdString();
+          session->editZone("Edit approach footprint topic", [&](YAML::Node zone) {
+              setParameter(zone, "footprint_topic", YAML::Node(topic));
+          });
+        }
+      };
+    QObject::connect(footprint_topic->lineEdit(), &QLineEdit::editingFinished, panel,
+      update_approach_topic);
+    QObject::connect(footprint_topic, qOverload<int>(&QComboBox::activated), panel,
+      [update_approach_topic](int) {update_approach_topic();});
     footprint_topic->setToolTip(
         "Any PolygonStamped footprint topic, including local/global costmap published_footprint. "
         "Use an absolute topic for remapped deployments.");
     footprint_layout->addWidget(footprint_topic);
     action(footprint_layout, "Overlay footprint topic", panel, [this]() {
-        if (ros) {
-          ros->setFootprintTopic(footprint_topic->currentText().trimmed().toStdString());
+        if (session->usesApproachFootprint(session->zone)) {
+          const auto topic = footprint_topic->currentText().trimmed().toStdString();
+          session->editZone("Edit approach footprint topic", [&](YAML::Node zone) {
+            setParameter(zone, "footprint_topic", YAML::Node(topic));
+          });
+        } else if (ros) {
+          overlay_footprint_topic = footprint_topic->currentText().trimmed();
+          session->manual_footprint.clear();
+          footprint_preview->update();
+          ros->setFootprintTopic(overlay_footprint_topic.toStdString());
         }
     });
     manual_footprint = new QPlainTextEdit(panel);
@@ -426,15 +632,45 @@ struct EditorPanel::Impl
           auto value = YAML::Load(manual_footprint->toPlainText().toStdString());
           session->manual_footprint =
           value.IsScalar() ? regularPolygon(64, value.as<double>()) : readPoints(value);
+          footprint_preview->update();
           session->notify();
       });
     });
     action(footprint_layout, "Copy footprint into selected geometry", panel,
       [this]() {guard([&]() {copyFootprint();});});
+    footprint_layout->addStretch();
+    zone_error = new QLabel(zone_dialog);
+    zone_error->setWordWrap(true);
+    zone_error->setTextFormat(Qt::PlainText);
+    editor_layout->addWidget(zone_error);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel,
+        zone_dialog);
+    buttons->setObjectName("zoneEditorButtons");
+    buttons->button(QDialogButtonBox::Save)->setText("Save changes");
+    editor_layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, panel, [this]() {
+        try {
+          const auto next_name = name->text().trimmed().toStdString();
+          if (!std::regex_match(next_name, std::regex("[A-Za-z_][A-Za-z0-9_]*"))) {
+            throw std::invalid_argument("Choose a valid zone or velocity-range name");
+          }
+          session->commitZoneEdit(editing_zone_range.empty() ? next_name : session->editingZone(),
+            editing_zone_range, editing_zone_range.empty() ? "" : next_name);
+          zone_dialog->accept();
+          refresh();
+        } catch (const std::exception & error) {
+          zone_error->setText(QString::fromUtf8(error.what()));
+        }
+    });
+    QObject::connect(buttons, &QDialogButtonBox::rejected, zone_dialog, &QDialog::reject);
+    QObject::connect(zone_dialog, &QDialog::rejected, panel, [this]() {
+        session->cancelZoneEdit();
+        refresh();
+    });
   }
   void sourceTab()
   {
-    auto *layout = tab(tabs, "Observation Sources");
+    auto *layout = tab(tabs, "Sources");
     sources = new QListWidget(panel);
     sources->setMinimumHeight(120);
     layout->addWidget(sources);
@@ -445,64 +681,212 @@ struct EditorPanel::Impl
                      });
     auto *add = new QHBoxLayout;
     layout->addLayout(add);
-    auto *source_type = new QComboBox(panel);
-    source_type->addItems({"scan", "pointcloud", "range", "polygon"});
-    add->addWidget(source_type);
-    action(add, "+ Source", panel, [this, source_type]() {
-        auto type = source_type->currentText().toStdString();
-        session->edit("Add observation source", [&](Configuration & c) {
-          auto p = c.parameters();
-          source = uniqueName(p, "Source");
-          auto list = identifiers(p, "observation_sources");
-          list.push_back(source);
-          setParameter(p, "observation_sources", YAML::Node(list));
-          YAML::Node source_node(YAML::NodeType::Map);
-          source_node["type"] = type;
-          applyDefaults(source_node, sourceFields(c.target, source_node));
-          setParameter(p, source, source_node);
-      });
-    });
+    action(add, "+ Source", panel, [this]() {openSourceEditor(true);});
     auto *row = new QHBoxLayout;
     layout->addLayout(row);
     action(row, "Delete", panel, [this]() {manageSource("delete");});
     action(row, "↑", panel, [this]() {manageSource("up");});
     action(row, "↓", panel, [this]() {manageSource("down");});
-    auto *source_name = new QLineEdit(panel);
-    layout->addWidget(source_name);
-    source_name->setPlaceholderText("New source name");
-    action(layout, "Rename source", panel,
-      [this, source_name]() {manageSource(source_name->text().toStdString());});
+    auto *edit_source = action(row, "Edit…", panel, [this]() {openSourceEditor();});
+    edit_source->setObjectName("editSourceButton");
+    QObject::connect(sources, &QListWidget::itemDoubleClicked, panel,
+      [this](QListWidgetItem *) {openSourceEditor();});
+    source_dialog = new QDialog(panel);
+    source_dialog->setObjectName("sourceEditorDialog");
+    source_dialog->setSizeGripEnabled(true);
+    auto *source_layout = new QVBoxLayout(source_dialog);
+    layout = source_layout;
+    auto *hint =
+      new QLabel("Save changes updates the local configuration. Cancel discards this edit.",
+      source_dialog);
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    source_name = new QLineEdit(panel);
+    auto *name_form = new QFormLayout;
+    name_form->addRow("Name", source_name);
+    layout->addLayout(name_form);
+    source_name->setObjectName("sourceRename");
+    source_name->setPlaceholderText("Enter a source name…");
+    auto placeholder_palette = source_name->palette();
+    auto placeholder_color = placeholder_palette.color(QPalette::Text);
+    placeholder_color.setAlpha(110);
+    placeholder_palette.setColor(QPalette::PlaceholderText, placeholder_color);
+    source_name->setPalette(placeholder_palette);
     source_properties = new ParameterTable(panel);
     layout->addWidget(source_properties);
-    source_properties->edited = [this](const std::string & key, const YAML::Node & value) {
-        guard([&]() {
-            session->edit("Edit observation source", [&](Configuration & c) {
-              setParameter(parameter(c.parameters(), source), key, value);
-        });
-      });
+    source_properties->options = [this](const Field & field) {
+        std::vector<std::string> topics;
+        if (field.key != "topic") {return topics;}
+        const auto type = sourceMessageType(stringValue(
+          source_working, "type", "scan"));
+        for (const auto & topic : session->live.topics) {
+          if (std::find(topic.second.begin(), topic.second.end(), type) != topic.second.end()) {
+            topics.push_back(topic.first);
+          }
+        }
+        return topics;
       };
-    source_topics = new QComboBox(panel);
-    source_topics->setEditable(true);
-    layout->addWidget(source_topics);
-    action(layout, "Use selected compatible topic", panel, [this]() {
-        session->edit("Select source topic", [&](Configuration & c) {
-          setParameter(parameter(c.parameters(), source), "topic",
-                     YAML::Node(source_topics->currentText().toStdString()));
-      });
+    source_properties->edited = [this](const std::string & key, const YAML::Node & value) {
+        if (!source_editing) {return;}
+        setParameter(source_working, key, value);
+        if (key == "type") {
+          applyDefaults(source_working, sourceFields(session->draft.target, source_working));
+          QTimer::singleShot(0, panel, [this]() {
+              if (source_editing) {refreshSourceEditor();}
+          });
+        }
+      };
+    action(layout, "Refresh available topics", panel, [this]() {if (ros) {ros->refresh();}});
+    source_error = new QLabel(source_dialog);
+    source_error->setObjectName("sourceEditorError");
+    source_error->setWordWrap(true);
+    source_error->setTextFormat(Qt::PlainText);
+    layout->addWidget(source_error);
+    auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel,
+      source_dialog);
+    buttons->setObjectName("sourceEditorButtons");
+    buttons->button(QDialogButtonBox::Save)->setText("Save changes");
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, panel, [this]() {saveSourceEditor();});
+    QObject::connect(buttons, &QDialogButtonBox::rejected, source_dialog, &QDialog::reject);
+    QObject::connect(source_dialog, &QDialog::rejected, panel, [this]() {
+        source_editing = false;
+        source_working.reset(YAML::Node(YAML::NodeType::Undefined));
     });
-    layout->addStretch();
+  }
+  void refreshSourceEditor()
+  {
+    if (!source_editing) {return;}
+    source_properties->populate(source_working,
+        sourceFields(session->draft.target, source_working));
+    source_properties->setEnabled(true);
+    source_dialog->setWindowTitle(adding_source ? "Add observation source" :
+      "Edit observation source · " + QString::fromStdString(editing_source_name));
+  }
+  void openSourceEditor(bool create = false)
+  {
+    if (!source_editing) {
+      if (!create && source.empty()) {return;}
+      adding_source = create;
+      source_error->clear();
+      source_edit_section = session->draft.selected();
+      editing_source_name = create ? uniqueName(session->draft.parameters(), "Source") : source;
+      if (create) {
+        source_working.reset(YAML::Node(YAML::NodeType::Map));
+        source_working["type"] = "scan";
+        applyDefaults(source_working, sourceFields(session->draft.target, source_working));
+      } else {
+        source_working.reset(YAML::Clone(parameter(session->draft.parameters(), source)));
+      }
+      source_original.reset(YAML::Clone(source_working));
+      source_name->setText(QString::fromStdString(editing_source_name));
+      source_editing = true;
+      refreshSourceEditor();
+    }
+    if (!source_dialog_sized) {
+      fitInitialEditorSize(source_dialog);
+      source_dialog_sized = true;
+    }
+    source_dialog->show();
+    source_dialog->raise();
+    source_dialog->activateWindow();
+  }
+  void saveSourceEditor()
+  {
+    try {
+      if (!source_editing) {return;}
+      const auto next_name = source_name->text().trimmed().toStdString();
+      if (!std::regex_match(next_name, std::regex("[A-Za-z_][A-Za-z0-9_]*"))) {
+        throw std::runtime_error("Choose a valid observation source name");
+      }
+      if (session->draft.selected() != source_edit_section) {
+        throw std::runtime_error(
+            "The selected configuration changed. Cancel and reopen this editor.");
+      }
+      session->edit(adding_source ? "Add observation source" : "Edit observation source",
+        [&](Configuration & c) {
+          auto p = c.parameters();
+          auto names = identifiers(p, "observation_sources");
+          if ((adding_source || next_name != editing_source_name) && parameter(p, next_name)) {
+            throw std::runtime_error("That name is already in use");
+          }
+          if (adding_source) {
+            names.push_back(next_name);
+          } else {
+            auto found = std::find(names.begin(), names.end(), editing_source_name);
+            if (found == names.end() ||
+            emitYaml(parameter(p, editing_source_name)) != emitYaml(source_original))
+            {
+              throw std::runtime_error(
+                "This source changed while the editor was open. Cancel and reopen it.");
+            }
+            *found = next_name;
+            if (next_name != editing_source_name) {
+              p.remove(editing_source_name);
+              for (const auto & zone : identifiers(p, "polygons")) {
+                auto z = parameter(p, zone);
+                if (!parameter(z, "sources_names")) {continue;}
+                auto subset = identifiers(z, "sources_names");
+                std::replace(subset.begin(), subset.end(), editing_source_name, next_name);
+                setParameter(z, "sources_names", YAML::Node(subset));
+              }
+            }
+          }
+          setParameter(p, next_name, source_working);
+          setParameter(p, "observation_sources", YAML::Node(names));
+          });
+      source = next_name;
+      source_editing = false;
+      source_dialog->accept();
+      refresh();
+    } catch (const std::exception & error) {
+      source_error->setText(QString::fromUtf8(error.what()));
+    }
   }
   void liveTab()
   {
-    auto *layout = tab(tabs, "Live Monitor");
+    auto *layout = tab(tabs, "Live");
+    live_enabled = new QCheckBox("Monitor reported status", panel);
+    live_enabled->setToolTip(
+        "Optional monitoring. Leave off for lightweight configuration editing.");
+    layout->addWidget(live_enabled);
+    QObject::connect(live_enabled, &QCheckBox::toggled, panel, [this](bool enabled) {
+        if (ros) {
+          ros->setMonitoringEnabled(enabled);
+        }
+    });
+
     live_text = new QPlainTextEdit(panel);
     live_text->setReadOnly(true);
-    live_text->setMinimumHeight(200);
+    live_text->setObjectName("monitorStatus");
+    live_text->setMinimumHeight(140);
+    live_text->setMaximumHeight(240);
     layout->addWidget(live_text);
+    auto *explanation = new QLabel(
+      "The monitor reports one selected action and polygon, not every matching zone.", panel);
+    explanation->setWordWrap(true);
+    layout->addWidget(explanation);
+    live_dialog = new QDialog(panel);
+    live_dialog->setWindowTitle("Monitor details");
+    live_dialog->resize(640, 480);
+    auto *dialog_layout = new QVBoxLayout(live_dialog);
+    auto *details_tabs = new QTabWidget(live_dialog);
+    dialog_layout->addWidget(details_tabs);
+    auto *main_layout = layout;
+    action(main_layout, "Monitor details…", panel, [this]() {
+        live_dialog->show(); live_dialog->raise();
+    });
+    main_layout->addStretch();
+    layout = tab(details_tabs, "Velocities and topics");
+    live_details = new QPlainTextEdit(live_dialog);
+    live_details->setReadOnly(true);
+    layout->addWidget(live_details);
+    layout = tab(details_tabs, "Configuration differences");
     diff = new QPlainTextEdit(panel);
     diff->setReadOnly(true);
     diff->setPlaceholderText("Live → draft parameter differences");
     layout->addWidget(diff);
+    layout = tab(details_tabs, "Topic overrides");
     overrides = new QTableWidget(panel);
     overrides->setColumnCount(2);
     overrides->setRowCount(3);
@@ -531,6 +915,9 @@ struct EditorPanel::Impl
                               overrides->item(row, 1)->text().toStdString());
         }
     });
+    auto *close = new QDialogButtonBox(QDialogButtonBox::Close, live_dialog);
+    dialog_layout->addWidget(close);
+    QObject::connect(close, &QDialogButtonBox::rejected, live_dialog, &QDialog::hide);
   }
   void addZone(const std::string & type)
   {
@@ -559,7 +946,7 @@ struct EditorPanel::Impl
   }
   void addRange()
   {
-    if (stringValue(parameter(session->draft.parameters(), session->zone), "type") !=
+    if (stringValue(session->zoneParameters(session->zone), "type") !=
       "velocity_polygon")
     {
       message->setText("Select a velocity_polygon parent zone first.");
@@ -689,11 +1076,79 @@ struct EditorPanel::Impl
       });
     });
   }
+  void syncApproachTopics()
+  {
+    const auto topics = session->approachFootprintTopics();
+    if (ros) {
+      ros->setApproachFootprintTopics(topics);
+    }
+    const auto selected = topics.find(session->zone);
+    if (selected != topics.end()) {
+      QSignalBlocker block(footprint_topic);
+      if (!showing_approach_topic) {
+        overlay_footprint_topic = footprint_topic->currentText();
+      }
+      if (!footprint_topic->lineEdit()->hasFocus()) {
+        footprint_topic->setEditText(QString::fromStdString(selected->second));
+      }
+      showing_approach_topic = true;
+      footprint_status->setText("Approach geometry follows this zone's configured footprint topic. "
+        "Coordinates are read-only; editing the topic changes only the local configuration.");
+    } else {
+      if (showing_approach_topic) {
+        QSignalBlocker block(footprint_topic);
+        footprint_topic->setEditText(overlay_footprint_topic);
+      }
+      showing_approach_topic = false;
+      footprint_status->setText(
+          "Optional robot footprint overlay. This does not change zone geometry.");
+    }
+  }
+  void updateApproachGeometry()
+  {
+    session->approach_geometry.clear();
+    session->approach_status.clear();
+    for (const auto & entry : session->approachFootprintTopics()) {
+      auto & text = session->approach_status[entry.first];
+      const auto received = session->live.approach_footprints.find(entry.first);
+      if (received == session->live.approach_footprints.end()) {
+        text = "Waiting for PolygonStamped on " +
+          RosInterface::resolveTopic(session->live.node, entry.second);
+        continue;
+      }
+      const auto & footprint = received->second;
+      auto *context = panel->getDisplayContext();
+      Ogre::Vector3 base, source;
+      Ogre::Quaternion base_rotation, source_rotation;
+      if (!context || !context->getFrameManager()->getTransform(session->baseFrame(),
+          footprint.stamp, base, base_rotation) ||
+        !context->getFrameManager()->getTransform(footprint.frame, footprint.stamp,
+          source, source_rotation))
+      {
+        text = "Missing TF from " + footprint.frame + " to " + session->baseFrame();
+        continue;
+      }
+      auto & points = session->approach_geometry[entry.first];
+      for (const auto & point : footprint.points) {
+        const auto transformed = base_rotation.Inverse() *
+          (source + source_rotation * Ogre::Vector3(point.x, point.y, point.z) - base);
+        points.push_back({transformed.x, transformed.y, transformed.z});
+      }
+      text = "Topic-driven approach footprint (read-only)";
+    }
+    if (session->usesApproachFootprint(session->zone)) {
+      const auto text = QString::fromStdString(session->approach_status[session->zone]);
+      footprint_status->setText(text);
+      if (geometry->isVisible()) {
+        geometry->refresh();
+      }
+    }
+  }
   void refresh()
   {
     guard([&]() {
-        QSignalBlocker bt(target), bs(sections), bz(zones), bo(sources);
-        target->setCurrentIndex(static_cast<int>(session->draft.target));
+        QSignalBlocker bs(sections), bz(zones), bo(sources);
+        updateOrigin();
         sections->clear();
         for (const auto & path : session->draft.sections()) {
           QStringList parts;
@@ -737,17 +1192,59 @@ struct EditorPanel::Impl
           }
           item->setExpanded(true);
         }
-        name->setText(QString::fromStdString(session->subpolygon.empty() ? session->zone :
-                                                                         session->subpolygon));
-        node_properties->populate(p, nodeFields(session->draft.target));
-        auto z = parameter(p, session->zone);
+        const bool editing_zone = !session->editingZone().empty();
+        zones->setEnabled(!editing_zone);
+        panel->findChild<QComboBox *>("zoneType")->setEnabled(!editing_zone);
+        panel->findChild<QPushButton *>("addZoneButton")->setEnabled(!editing_zone);
+        panel->findChild<QToolButton *>("zoneMoreActions")->setEnabled(!editing_zone);
+        if (!editing_zone) {
+          name->setText(QString::fromStdString(session->subpolygon.empty() ? session->zone :
+            session->subpolygon));
+        }
+        zone_dialog->setWindowTitle("Edit zone · " + QString::fromStdString(session->zone) +
+        (session->subpolygon.empty() ? "" : "/" + QString::fromStdString(session->subpolygon)));
+        auto fields = nodeFields(session->draft.target);
+        fields.erase(std::remove_if(fields.begin(), fields.end(), [](const Field & field) {
+          return field.key == "polygons" || field.key == "observation_sources";
+          }), fields.end());
+        node_properties->populate(p, fields);
+        configuration_tree->clear();
+        for (const auto & category : {"polygons", "observation_sources"}) {
+          auto *root = new QTreeWidgetItem(configuration_tree,
+          {QString(category) == "polygons" ? "Zones" : "Observation sources"});
+          for (const auto & entry : identifiers(p, category)) {
+            const auto node = parameter(p, entry);
+            auto *child = new QTreeWidgetItem(root, {QString::fromStdString(entry),
+              QString::fromStdString(stringValue(node, "type"))});
+            child->setData(0, Qt::UserRole, QString::fromStdString(entry));
+            std::function<void(QTreeWidgetItem *, const YAML::Node &, const std::string &)> append;
+            append = [&](QTreeWidgetItem *parent, const YAML::Node & values,
+            const std::string & path) {
+              if (!values.IsMap()) {return;}
+              for (const auto & value : values) {
+                const auto key = value.first.as<std::string>();
+                auto *property = new QTreeWidgetItem(parent, {QString::fromStdString(key),
+                  formatParameterValue(value.second, key)});
+                property->setData(0, Qt::UserRole, QString::fromStdString(path + "." + key));
+                property->setToolTip(1, QString::fromStdString(emitYaml(value.second)));
+                append(property, value.second, path + "." + key);
+              }
+            };
+            append(child, node, entry);
+          }
+          root->setExpanded(true);
+        }
+        auto z = session->zoneParameters(session->zone);
         zone_properties->populate(
           session->subpolygon.empty() ? z : parameter(z, session->subpolygon),
           session->subpolygon.empty() ? zoneFields(session->draft.target, z, session->zone) :
                                         subPolygonFields(boolValue(z, "holonomic")));
         zone_properties->setEnabled(!session->zone.empty());
+        syncApproachTopics();
         geometry->refresh();
-        velocity->refresh();
+        if (tabs->currentIndex() == 2) {
+          velocity->refresh();
+        }
         sources->clear();
         for (const auto & s : identifiers(p, "observation_sources")) {
           sources->addItem(QString::fromStdString(s));
@@ -755,11 +1252,16 @@ struct EditorPanel::Impl
             sources->setCurrentRow(sources->count() - 1);
           }
         }
-        auto s = parameter(p, source);
-        source_properties->populate(s, sourceFields(session->draft.target, s));
-        source_properties->setEnabled(!source.empty());
+        if (source_editing && !source_dialog->isVisible()) {refreshSourceEditor();}
+        footprint_preview->update();
         refreshTopics();
-        validateDraft();
+        ui_configuration = session->draft.serialize();
+        ui_zone = session->zone;
+        ui_subpolygon = session->subpolygon;
+        validation->clear();
+        validation_results.clear();
+        validation_summary->setText("Not checked since the last change");
+        validation->addItem("Configuration changed. Click Validate draft to check it.");
     });
   }
   void validateDraft()
@@ -774,21 +1276,34 @@ struct EditorPanel::Impl
           results,
           session->zone + "." + (session->subpolygon.empty() ? "" : session->subpolygon + "."));
         source_properties->showIssues(results, source + ".");
-        for (const auto & r : results) {
-          const auto severity = r.severity == Severity::Error ? "ERROR" :
-          r.severity == Severity::Warning ? "WARNING" :
-          "INFO";
-          auto *item = new QListWidgetItem(
-            QString::fromStdString(std::string(severity) + " " + r.path + ": " + r.explanation),
-            validation);
-          item->setData(Qt::UserRole, QString::fromStdString(r.path));
-          item->setToolTip(QString::fromStdString(r.suggestion));
-        }
-        if (results.empty()) {
-          validation->addItem(
-            "No configuration issues found. Robot safety is not established by this check.");
-        }
+        validation_results = std::move(results);
+        renderValidation();
     });
+  }
+  void renderValidation()
+  {
+    if (!validation) {return;}
+    validation->clear();
+    std::stable_sort(validation_results.begin(), validation_results.end(),
+      [](const ValidationResult & a, const ValidationResult & b) {return a.severity < b.severity;});
+    std::size_t errors = 0, warnings = 0, information = 0;
+    for (const auto & issue : validation_results) {
+      if (issue.severity == Severity::Error) {
+        ++errors;
+      } else if (issue.severity == Severity::Warning) {++warnings;} else {++information;}
+      if (issue.severity == Severity::Information && !show_information->isChecked()) {continue;}
+      const auto severity = issue.severity == Severity::Error ? "ERROR" :
+        issue.severity == Severity::Warning ? "WARNING" : "INFO";
+      auto *item = new QListWidgetItem(QString::fromStdString(
+        std::string(severity) + " " + issue.path + ": " + issue.explanation), validation);
+      item->setData(Qt::UserRole, QString::fromStdString(issue.path));
+      item->setToolTip(QString::fromStdString(issue.suggestion));
+    }
+    validation_summary->setText(QString("%1 errors · %2 warnings · %3 informational")
+      .arg(errors).arg(warnings).arg(information));
+    if (errors == 0 && warnings == 0) {
+      validation->addItem("No errors or warnings. Informational messages are optional.");
+    }
   }
   void navigate(const std::string & path)
   {
@@ -805,7 +1320,7 @@ struct EditorPanel::Impl
         session->subpolygon = sub;
       }
       tabs->setCurrentIndex(1);
-      refresh();
+      openZoneEditor();
       zone_properties->focusPath(
           session->subpolygon.empty() ?
                 remainder :
@@ -815,10 +1330,12 @@ struct EditorPanel::Impl
       if (std::find(list.begin(), list.end(), first) != list.end()) {
         source = first;
         tabs->setCurrentIndex(3);
-        refresh();
+        openSourceEditor();
         source_properties->focusPath(path.substr(path.find('.') + 1));
       } else {
         tabs->setCurrentIndex(0);
+        node_dialog->show();
+        node_dialog->raise();
         node_properties->focusPath(path);
       }
     }
@@ -837,6 +1354,8 @@ struct EditorPanel::Impl
           return;
         }
         session->edit("Import YAML", [&](Configuration & c) {c = next;});
+        session->clearNodeOrigin();
+        session->rememberExportBaseline();
         session->history.setClean();
         message->setText(
           "Imported. YAML comments/formatting/anchors are not preserved; values and "
@@ -848,9 +1367,15 @@ struct EditorPanel::Impl
     guard([&]() {
         auto results = validate(session->draft, session->envelope);
         if (hasErrors(results)) {
-          tabs->setCurrentIndex(5);
-          message->setText("Resolve validation errors before exporting.");
-          return;
+          const auto count = std::count_if(results.begin(), results.end(),
+          [](const ValidationResult & issue) {return issue.severity == Severity::Error;});
+          if (QMessageBox::warning(panel, "Export configuration with errors?",
+            QString("Validation found %1 error(s). Save this unfinished configuration anyway?\n"
+              "It may not be usable by Nav2. Review the Checks tab before deploying.").arg(count),
+            QMessageBox::Save | QMessageBox::Cancel, QMessageBox::Cancel) != QMessageBox::Save)
+          {
+            return;
+          }
         }
         auto filename = QFileDialog::getSaveFileName(panel, "Export native ROS parameter YAML", {},
                                                    "YAML (*.yaml)");
@@ -863,40 +1388,100 @@ struct EditorPanel::Impl
         {
           return;
         }
-        auto answer =
-        QMessageBox::question(panel, "Export scope",
-                                "Export the complete updated parameter file?\nChoose No to "
-                                "export only the selected node, retaining its namespace.",
-                                QMessageBox::Yes | QMessageBox::No | QMessageBox::Cancel);
-        if (answer == QMessageBox::Cancel) {
-          return;
+        QDialog options_dialog(panel);
+        options_dialog.setWindowTitle("Export options");
+        options_dialog.setObjectName("exportOptions");
+        auto *layout = new QVBoxLayout(&options_dialog);
+        auto *scope = new QComboBox(&options_dialog);
+        scope->setObjectName("exportScope");
+        scope->addItems({"Full selected node configuration", "Changes only since last import/read",
+          "Complete imported parameter file"});
+        layout->addWidget(scope);
+        const bool different = session->draft.serialize() != session->draft.serialize(true);
+        if (!different) {
+          scope->setItemData(2, 0, Qt::UserRole - 1);
+          auto *note =
+          new QLabel("Only this node is loaded; complete-file export adds no other nodes.");
+          note->setWordWrap(true);
+          layout->addWidget(note);
         }
-        saveYaml(session->draft, filename.toStdString(), answer == QMessageBox::No, overwrite);
+        auto *compact = new QCheckBox("Include explicit values that equal Nav2 defaults",
+          &options_dialog);
+        compact->setChecked(true);
+        layout->addWidget(compact);
+        auto *qos = new QCheckBox("Include ROS qos_overrides settings", &options_dialog);
+        qos->setChecked(true);
+        layout->addWidget(qos);
+        QObject::connect(scope, qOverload<int>(&QComboBox::currentIndexChanged),
+          &options_dialog, [compact](int index) {compact->setEnabled(index != 1);});
+        auto *numbers = new QCheckBox("Clean known numeric values (12 significant digits)",
+          &options_dialog);
+        numbers->setChecked(true);
+        layout->addWidget(numbers);
+        auto *note = new QLabel("Unknown parameters and unrelated nodes are preserved. "
+          "Turn off numeric cleaning for exact stored precision.");
+        note->setWordWrap(true);
+        layout->addWidget(note);
+        auto *buttons = new QDialogButtonBox(QDialogButtonBox::Save | QDialogButtonBox::Cancel);
+        layout->addWidget(buttons);
+        QObject::connect(buttons, &QDialogButtonBox::accepted, &options_dialog, &QDialog::accept);
+        QObject::connect(buttons, &QDialogButtonBox::rejected, &options_dialog, &QDialog::reject);
+        if (options_dialog.exec() != QDialog::Accepted) {return;}
+        const ExportOptions export_options{!compact->isChecked(), numbers->isChecked(),
+          qos->isChecked()};
+        if (scope->currentIndex() == 1) {
+          std::vector<std::string> removed;
+          auto changes = changesOnlyExport(session->draft, session->exportBaseline(),
+            export_options, &removed);
+          if (changes.parameters().size() == 0) {
+            QMessageBox::information(panel, "No parameter changes to export",
+              removed.empty() ? "No changes since the last import/read." :
+              "Only parameter removals remain. Export the full node configuration instead.");
+            return;
+          }
+          if (!removed.empty()) {
+            QString paths;
+            for (const auto & path : removed) {paths += "\n" + QString::fromStdString(path);}
+            if (QMessageBox::warning(panel, "Removed parameters",
+                "A YAML overlay cannot delete parameters from an earlier file. "
+                "These removals will not be represented:" + paths,
+                QMessageBox::Save | QMessageBox::Cancel) != QMessageBox::Save) {return;}
+          }
+          saveYaml(changes, filename.toStdString(), true, overwrite);
+        } else {
+          saveYaml(session->draft, filename.toStdString(), scope->currentIndex() == 0,
+            overwrite, export_options);
+        }
         session->history.setClean();
         message->setText("Exported native YAML. Deploy through your normal launch workflow.");
     });
   }
   void refreshTopics()
   {
-    const auto current = source_topics->currentText();
-    const auto fp = footprint_topic->currentText();
-    QSignalBlocker sb(source_topics), fb(footprint_topic);
-    source_topics->clear();
-    footprint_topic->clear();
-    auto type = sourceMessageType(
-        stringValue(parameter(session->draft.parameters(), source), "type", "scan"));
-    for (const auto & topic : session->live.topics) {
-      if (std::find(topic.second.begin(), topic.second.end(), type) != topic.second.end()) {
-        source_topics->addItem(QString::fromStdString(topic.first));
-      }
-      if (std::find(topic.second.begin(), topic.second.end(),
-                    "geometry_msgs/msg/PolygonStamped") != topic.second.end())
-      {
-        footprint_topic->addItem(QString::fromStdString(topic.first));
+    if (auto *combo = source_properties->findChild<QComboBox *>("parameterTopic")) {
+      if (!combo->lineEdit()->hasFocus() && !combo->view()->isVisible()) {
+        const auto current = combo->currentText();
+        const auto topics = source_properties->options(Field{"topic", ParameterType::String,
+              YAML::Node(), "", false});
+        QStringList previous, available;
+        for (int i = 0; i < combo->count(); ++i) {previous << combo->itemText(i);}
+        for (const auto & topic : topics) {available << QString::fromStdString(topic);}
+        if (previous != available) {
+          QSignalBlocker block(combo);
+          combo->clear(); combo->addItems(available); combo->setEditText(current);
+        }
       }
     }
-    source_topics->setEditText(current);
-    footprint_topic->setEditText(fp);
+    if (footprint_topic->lineEdit()->hasFocus() || footprint_topic->view()->isVisible()) {return;}
+    const auto current = footprint_topic->currentText();
+    QSignalBlocker block(footprint_topic);
+    footprint_topic->clear();
+    for (const auto & topic : session->live.topics) {
+      if (std::find(topic.second.begin(), topic.second.end(),
+          "geometry_msgs/msg/PolygonStamped") != topic.second.end())
+      {footprint_topic->addItem(QString::fromStdString(topic.first));}
+    }
+    footprint_topic->setEditText(current);
   }
   void monitor()
   {
@@ -906,15 +1491,48 @@ struct EditorPanel::Impl
     guard([&]() {
         session->live = ros->snapshot();
         auto & live = session->live;
-        status->setText(QString::fromStdString(live.status + "\nNode: " + live.node +
-                                             " | Lifecycle: " + live.lifecycle));
-        auto selected = nodes->currentText();
-        QSignalBlocker block(nodes);
-        nodes->clear();
-        for (const auto & candidate : live.candidates) {
-          nodes->addItem(QString::fromStdString(candidate));
+        const auto details = QString::fromStdString(live.status + "\nNode: " + live.node +
+          " | Lifecycle: " + live.lifecycle);
+        status->setText(live.node.empty() ? "Offline" :
+          QString::fromStdString(live.node + (live.connected ? " · " + live.lifecycle :
+        " · disconnected")));
+        status->setToolTip(details);
+        if (connection_details->isVisible()) {
+          updateReadOnlyText(connection_details, details);
         }
-        nodes->setEditText(selected);
+        // Never rebuild an editable combo while the user is typing or choosing an item.
+        if (!nodes->lineEdit()->hasFocus() && !nodes->view()->isVisible()) {
+          QStringList candidates;
+          QStringList conventional;
+          for (const auto & candidate : live.candidates) {
+            auto value = QString::fromStdString(candidate);
+            candidates.push_back(value);
+            if (value.section('/', -1) == "collision_monitor") {
+              conventional.push_back(value);
+            }
+          }
+          candidates.sort();
+          auto selected = nodes->currentText();
+          if (find_node) {
+            if (conventional.size() == 1) {
+              selected = conventional.front();
+              find_node = false;
+            } else if (conventional.isEmpty() && candidates.size() == 1) {
+              selected = candidates.front();
+              find_node = false;
+            }
+          }
+          QStringList previous;
+          for (int i = 0; i < nodes->count(); ++i) {
+            previous.push_back(nodes->itemText(i));
+          }
+          if (previous != candidates || selected != nodes->currentText()) {
+            QSignalBlocker block(nodes);
+            nodes->clear();
+            nodes->addItems(candidates);
+            nodes->setEditText(selected);
+          }
+        }
         if (want_draft_read && live.parameter_revision > applied_revision &&
         live.parameters.IsMap())
         {
@@ -927,21 +1545,51 @@ struct EditorPanel::Impl
             document[live.node]["ros__parameters"] = YAML::Clone(live.parameters);
             auto next = Configuration::parse(emitYaml(document));
             next.target = session->draft.target;
-            session->edit("Read node configuration", [&](Configuration & c) {c = next;});
+            session->loadNodeConfiguration(next, live.node);
+            source.clear();
+            tabs->setCurrentIndex(1);
+            message->setText("Loaded node configuration.");
           }
         }
-        QString text = "ACTUAL MONITORED STATE (passive)\n";
+        syncApproachTopics();
+        updateApproachGeometry();
+        if (footprint_preview->isVisible()) {footprint_preview->update();}
+        if (source_dialog->isVisible()) {refreshTopics();}
+        if (tabs->currentIndex() != 4 && !live_dialog->isVisible()) {
+          return;
+        }
+        updateReadOnlyText(live_text, monitorStatusText(live, live_enabled->isChecked()));
+        if (!live_dialog->isVisible()) {return;}
+        QString text = "MONITOR REPORT (passive; state is transition-based)\n";
         text += QString::fromStdString("Node: " + live.node + "\nLifecycle: " + live.lifecycle +
-                                     "\nAction: " + live.action +
-                                     "\nTriggered polygon: " + live.triggered_polygon);
-        text += QString(
-                  "\nState receipt age: %1 s (state message has no stamp)\nInput [%2]: "
-                  "%3\nOutput [%4]: %5")
-        .arg(live.state_age, 0, 'f', 2)
-        .arg(QString::fromStdString(live.input_type))
+          "\nLast reported action: " + (live.state_age <
+        0 ? "Waiting for a state message" : live.action) +
+          "\nLast reported polygon: " + (live.state_age < 0 ? "Not reported" :
+        live.triggered_polygon.empty() ? "None" : live.triggered_polygon));
+        text += QString("\nState topic: %1 | publishers %2\n%3")
+        .arg(QString::fromStdString(live.state_topic.empty() ? "Not configured" : live.state_topic))
+        .arg(live.state_publishers)
+        .arg(live.state_age < 0 ? "No state received; this topic is not a heartbeat." :
+          QString("Last state received %1 s ago (message has no stamp)").arg(live.state_age, 0, 'f',
+          2));
+        text += QString("\n\nInput topic: %1 | publishers %2\n[%3]: %4"
+          "\nOutput topic: %5 | publishers %6\n[%7]: %8")
+        .arg(QString::fromStdString(live.input_topic)).arg(live.input_publishers)
+        .arg(QString::fromStdString(live.input_type.empty() ? "Type not discovered" :
+          live.input_type))
         .arg(velocityText(live.input, live.input_age))
-        .arg(QString::fromStdString(live.output_type))
+        .arg(QString::fromStdString(live.output_topic)).arg(live.output_publishers)
+        .arg(QString::fromStdString(live.output_type.empty() ? "Type not discovered" :
+          live.output_type))
         .arg(velocityText(live.output, live.output_age));
+        if (live.input_publishers == 0) {
+          text +=
+          "\nNo publisher on monitor input: no new command-driven collision processing expected.";
+        }
+        if (live.output_mixed_types) {
+          text +=
+          "\nOutput topic advertises mixed message types; using this monitor's publisher type.";
+        }
         if (live.input && live.output) {
           const double delta =
           std::hypot(live.input->x - live.output->x, live.input->y - live.output->y) +
@@ -949,65 +1597,26 @@ struct EditorPanel::Impl
           text += delta > 1e-6 ? "\nLatest samples differ (not time-synchronized)." :
           "\nLatest velocity samples agree.";
         }
-        for (auto & entry : live.sources) {
-          auto & s = entry.second;
-          Ogre::Vector3 p, b;
-          Ogre::Quaternion q, bq;
-          s.tf_available =
-          panel->getDisplayContext() && !s.frame.empty() &&
-          panel->getDisplayContext()->getFrameManager()->getTransform(s.frame, p, q) &&
-          panel->getDisplayContext()->getFrameManager()->getTransform(session->baseFrame(), b,
-                                                                        bq);
-          text += QString(
-                    "\n\n%1: %2\n%3 | publishers %4 | %5 Hz\nReceipt age %6 s | stamp age at "
-                    "receipt %7 s\nFrame %8 | latest TF %9 | timeout %10\n%11")
-          .arg(QString::fromStdString(entry.first))
-          .arg(QString::fromStdString(s.topic))
-          .arg(QString::fromStdString(s.type))
-          .arg(s.publishers)
-          .arg(s.hz, 0, 'f', 2)
-          .arg(s.age, 0, 'f', 2)
-          .arg(s.stamp_age, 0, 'f', 2)
-          .arg(QString::fromStdString(s.frame))
-          .arg(s.tf_available ? "available" : "missing")
-          .arg(s.timed_out ? "expired/unreceived" : "within configured limit")
-          .arg(QString::fromStdString(s.qos));
+        if (!live_enabled->isChecked()) {
+          text = "Live monitoring is off.\nEnable subscriptions above to receive monitor state "
+          "and velocity samples. Configuration reading does not require live monitoring.";
         }
-        if (live.parameters.IsMap()) {
-          bool consecutive = false, exclusions = false;
-          for (const auto & name : identifiers(live.parameters, "polygons")) {
-            consecutive |=
-            static_cast<bool>(parameter(live.parameters, name + ".trigger_consecutive_points"));
-          }
-          for (const auto & name : identifiers(live.parameters, "observation_sources")) {
-            exclusions |= static_cast<bool>(parameter(live.parameters, name + ".exclusion_zones"));
-          }
-          text += "\n\nDetected node parameter capabilities: ";
-          text +=
-          consecutive ? "consecutive thresholds declared; " : "consecutive thresholds absent; ";
-          text += exclusions ? "source exclusions declared" : "source exclusions absent";
-          text += "\nBuild ROS: " + QString::fromUtf8(qgetenv("ROS_DISTRO")) +
-          " | Target: " + QString::fromStdString(distributionName(session->draft.target));
-        }
-        text +=
-        "\n\nSource timing and latest TF are independent editor diagnostics; no claim of "
-        "internal Collision Monitor processing equivalence.";
-        live_text->setPlainText(text);
+        updateReadOnlyText(live_details, text);
         QStringList differences;
         if (live.parameters.IsMap()) {
           for (const auto & line : parameterDiff(live.parameters, session->draft.parameters())) {
             differences << QString::fromStdString(line);
           }
         }
-        diff->setPlainText(differences.join('\n'));
-        refreshTopics();
-        validateDraft();
+        updateReadOnlyText(diff, differences.join('\n'));
     });
   }
   void copyFootprint()
   {
     Polygon points = session->manual_footprint;
-    if (session->live.footprint) {
+    if (session->usesApproachFootprint(session->zone)) {
+      points = session->geometry();
+    } else if (points.empty() && session->live.footprint) {
       auto *context = panel->getDisplayContext();
       Ogre::Vector3 base, footprint;
       Ogre::Quaternion bq, fq;
@@ -1030,7 +1639,7 @@ struct EditorPanel::Impl
     if (points.empty()) {
       throw std::runtime_error("No footprint available; overlay a topic or manual polygon first");
     }
-    if (stringValue(parameter(session->draft.parameters(), session->zone), "type") == "circle") {
+    if (stringValue(session->zoneParameters(session->zone), "type") == "circle") {
       throw std::runtime_error(
           "Select a polygon/range to copy footprint vertices; use enclosing circle operation for "
           "circles");
@@ -1050,16 +1659,18 @@ void EditorPanel::onInitialize()
   }
   impl_->session->setParent(getDisplayContext());
   if (auto node = getDisplayContext()->getRosNodeAbstraction().lock()) {
-    impl_->ros = std::make_unique<RosInterface>(node->get_raw_node());
+    impl_->ros = std::make_unique<RosInterface>(node->get_raw_node(), false);
+    impl_->ros->setMonitoringEnabled(impl_->live_enabled->isChecked());
     if (!impl_->pending_node.isEmpty()) {
       impl_->ros->selectNode(impl_->pending_node.toStdString());
     }
-    impl_->ros->setFootprintTopic(impl_->footprint_topic->currentText().toStdString());
+    impl_->ros->setFootprintTopic(impl_->overlay_footprint_topic.toStdString());
+    impl_->syncApproachTopics();
     for (int row = 0; row < impl_->overrides->rowCount(); ++row) {
       impl_->ros->setTopicOverride(impl_->overrides->item(row, 0)->text().toStdString(),
                                    impl_->overrides->item(row, 1)->text().toStdString());
     }
-    impl_->poll.start(500);
+    impl_->poll.start(1000);
   }
 }
 void EditorPanel::save(rviz_common::Config config) const
@@ -1068,15 +1679,18 @@ void EditorPanel::save(rviz_common::Config config) const
   auto & i = *impl_;
   config.mapSetValue("Session", i.session->id);
   config.mapSetValue("Node", i.nodes->currentText());
-  config.mapSetValue("Target", static_cast<int>(i.session->draft.target));
   config.mapSetValue("Draft", QString::fromStdString(i.session->draft.serialize()));
+  config.mapSetValue("ExportBaseline",
+    QString::fromStdString(i.session->exportBaseline().serialize()));
   config.mapSetValue("SelectedSection",
       QString::fromStdString(emitYaml(YAML::Node(i.session->draft.selected()))));
   config.mapSetValue("Snap", i.session->snapping);
   config.mapSetValue("Grid", i.session->grid);
   config.mapSetValue("Opacity", i.session->opacity);
   config.mapSetValue("RotateOrigin", i.session->rotate_origin);
-  config.mapSetValue("FootprintTopic", i.footprint_topic->currentText());
+  config.mapSetValue("ApproachPreview", i.session->show_approach_preview);
+  config.mapSetValue("ApproachLiveVelocity", i.session->approach_use_live_velocity);
+  config.mapSetValue("FootprintTopic", i.overlay_footprint_topic);
   config.mapSetValue("ManualFootprint", i.manual_footprint->toPlainText());
   auto colors = config.mapMakeChild("Colors");
   for (const auto & color : i.session->colors) {
@@ -1093,7 +1707,6 @@ void EditorPanel::load(const rviz_common::Config & config)
   auto & i = *impl_;
   i.guard([&]() {
       QString value;
-      int target = 0;
       if (config.mapGetString("Session", &value)) {
       // Duplicated RViz panel configs receive a fresh ID; do not steal another panel's state.
         auto *existing = findSession(getDisplayContext(), value);
@@ -1103,13 +1716,17 @@ void EditorPanel::load(const rviz_common::Config & config)
         }
       }
       if (config.mapGetString("Draft", &value)) {
+        const auto detected_target = i.session->draft.target;
         i.session->draft = Configuration::parse(value.toStdString());
+        i.session->draft.target = detected_target;
       }
       if (config.mapGetString("SelectedSection", &value)) {
         i.session->draft.select(YAML::Load(value.toStdString()).as<KeyPath>());
       }
-      if (config.mapGetInt("Target", &target) && target >= 0 && target < 3) {
-        i.session->draft.target = static_cast<Distribution>(target);
+      if (config.mapGetString("ExportBaseline", &value)) {
+        i.session->setExportBaseline(Configuration::parse(value.toStdString()));
+      } else {
+        i.session->rememberExportBaseline();
       }
       if (config.mapGetString("Node", &value)) {
         i.pending_node = value;
@@ -1129,10 +1746,17 @@ void EditorPanel::load(const rviz_common::Config & config)
       if (config.mapGetFloat("Opacity", &number)) {
         i.opacity->setValue(number);
       }
+      if (config.mapGetBool("ApproachPreview", &on)) {
+        i.session->show_approach_preview = on;
+      }
+      if (config.mapGetBool("ApproachLiveVelocity", &on)) {
+        i.session->approach_use_live_velocity = on;
+      }
       if (config.mapGetBool("RotateOrigin", &on)) {
         i.origin->setChecked(on);
       }
       if (config.mapGetString("FootprintTopic", &value)) {
+        i.overlay_footprint_topic = value;
         i.footprint_topic->setEditText(value);
         if (i.ros) {
           i.ros->setFootprintTopic(value.toStdString());

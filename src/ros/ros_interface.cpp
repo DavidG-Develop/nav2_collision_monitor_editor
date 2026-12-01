@@ -15,11 +15,13 @@
 #include "nav2_collision_monitor_editor/compatibility.hpp"
 #include "nav2_msgs/msg/collision_monitor_state.hpp"
 #include "rcl_interfaces/srv/get_parameters.hpp"
+#include "rcl_interfaces/srv/get_parameter_types.hpp"
 #include "rcl_interfaces/srv/list_parameters.hpp"
 #include "rclcpp/expand_topic_or_service_name.hpp"
 #include "sensor_msgs/msg/laser_scan.hpp"
 #include "sensor_msgs/msg/point_cloud2.hpp"
 #include "sensor_msgs/msg/range.hpp"
+#include "rosgraph_msgs/msg/clock.hpp"
 
 namespace nav2_collision_monitor_editor
 {
@@ -29,6 +31,7 @@ using Clock = std::chrono::steady_clock;
 using List = rcl_interfaces::srv::ListParameters;
 using Get = rcl_interfaces::srv::GetParameters;
 using State = lifecycle_msgs::srv::GetState;
+using Types = rcl_interfaces::srv::GetParameterTypes;
 double age(Clock::time_point time)
 {
   return time == Clock::time_point{} ? -1 :
@@ -93,28 +96,40 @@ struct RosInterface::Impl
   std::string desired_node, desired_footprint;
   std::map<std::string, std::string> overrides, active_overrides;
   bool want_read{false}, want_refresh{true};
+  bool desired_monitoring{true}, monitoring_enabled{true};
   rclcpp::Client<List>::SharedPtr list_client;
   rclcpp::Client<Get>::SharedPtr get_client;
+  rclcpp::Client<Types>::SharedPtr types_client;
+  std::vector<std::string> uninitialized;
   rclcpp::Client<State>::SharedPtr state_client;
   struct Pending
   {
     Clock::time_point deadline;
     std::function<void()> cancel;
     std::shared_ptr<bool> done;
+    std::string configuration_service;
   };
   std::vector<Pending> pending;
   std::vector<rclcpp::Client<List>::SharedPtr> probes;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions;
   rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr footprint_subscription;
   std::string footprint_topic;
+  std::map<std::string, std::string> desired_approach_topics, active_approach_topics;
+  std::map<std::string, rclcpp::SubscriptionBase::SharedPtr> approach_subscriptions;
   std::size_t generation{0};
   bool reading{false}, lifecycle_pending{false};
   Clock::time_point graph_time{}, lifecycle_time{}, input_time{}, output_time{}, state_time{};
   std::map<std::string, Clock::time_point> source_time, first_source_time;
   std::map<std::string, double> source_timeout;
+  std::map<std::string, rclcpp::Time> source_stamp;
+  bool monitor_sim_time{false};
+  const bool source_diagnostics;
+  std::optional<rclcpp::Time> simulation_time;
+  rclcpp::Clock system_clock{RCL_SYSTEM_TIME};
+  std::map<bool, rclcpp::SubscriptionBase::SharedPtr> velocity_subscriptions;
 
-  explicit Impl(rclcpp::Node::SharedPtr n)
-  : node(std::move(n)), executor(rclcpp::ExecutorOptions())
+  Impl(rclcpp::Node::SharedPtr n, bool diagnostics)
+  : node(std::move(n)), executor(rclcpp::ExecutorOptions()), source_diagnostics(diagnostics)
   {
     group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
     executor.add_callback_group(group, node->get_node_base_interface());
@@ -139,13 +154,15 @@ struct RosInterface::Impl
       p.cancel();
     }
     subscriptions.clear();
+    velocity_subscriptions.clear();
     footprint_subscription.reset();
     executor.remove_callback_group(group);
   }
   template<typename Service, typename Callback>
   void request(
     const std::shared_ptr<rclcpp::Client<Service>> & client,
-    const std::shared_ptr<typename Service::Request> & req, Callback callback)
+    const std::shared_ptr<typename Service::Request> & req, Callback callback,
+    bool configuration_request = false)
   {
     auto done = std::make_shared<bool>(false);
     const auto current_generation = generation;
@@ -166,7 +183,8 @@ struct RosInterface::Impl
         });
     const auto id = future.request_id;
     pending.push_back({Clock::now() + std::chrono::seconds(3),
-        [client, id]() {client->remove_pending_request(id);}, done});
+        [client, id]() {client->remove_pending_request(id);}, done,
+        configuration_request ? client->get_service_name() : ""});
   }
   void select(const std::string & target)
   {
@@ -177,16 +195,22 @@ struct RosInterface::Impl
     pending.clear();
     probes.clear();
     subscriptions.clear();
+    velocity_subscriptions.clear();
     footprint_subscription.reset();
+    approach_subscriptions.clear();
+    active_approach_topics.clear();
     footprint_topic.clear();
     reading = false;
     lifecycle_pending = false;
     list_client.reset();
     get_client.reset();
+    types_client.reset();
     state_client.reset();
     source_time.clear();
     first_source_time.clear();
     source_timeout.clear();
+    source_stamp.clear();
+    simulation_time.reset();
     input_time = {};
     output_time = {};
     state_time = {};
@@ -207,6 +231,8 @@ struct RosInterface::Impl
         node->create_client<List>(target + "/list_parameters", rclcpp::ServicesQoS(), group);
       get_client =
         node->create_client<Get>(target + "/get_parameters", rclcpp::ServicesQoS(), group);
+      types_client =
+        node->create_client<Types>(target + "/get_parameter_types", rclcpp::ServicesQoS(), group);
       state_client =
         node->create_client<State>(target + "/get_state", rclcpp::ServicesQoS(), group);
     } catch (const std::exception & e) {
@@ -225,8 +251,18 @@ struct RosInterface::Impl
     probes.clear();
     const auto nodes = node->get_node_names();
     for (const auto & target : nodes) {
+      // Lifecycle nodes may not declare monitor parameters until configured.
+      // Keep conventional names discoverable even before parameter services are ready.
+      if (target.substr(target.find_last_of('/') + 1) == "collision_monitor") {
+        std::lock_guard<std::mutex> lock(mutex);
+        if (std::find(live.candidates.begin(), live.candidates.end(), target) ==
+          live.candidates.end())
+        {
+          live.candidates.push_back(target);
+        }
+      }
       if (probes.size() >= 64) {
-        break;
+        continue;
       }
       auto client =
         node->create_client<List>(target + "/list_parameters", rclcpp::ServicesQoS(), group);
@@ -259,6 +295,7 @@ struct RosInterface::Impl
       return;
     }
     reading = true;
+    uninitialized.clear();
     auto req = std::make_shared<List::Request>();
     req->depth = 0;
     request<List>(list_client, req, [this](const List::Response::SharedPtr response) {
@@ -266,8 +303,28 @@ struct RosInterface::Impl
         if (names->size() > 8192) {
           throw std::runtime_error("Node has more than 8192 parameters; read refused");
         }
-        readBatch(names, 0, std::make_shared<YAML::Node>(YAML::NodeType::Map));
-    });
+        if (!types_client || !types_client->service_is_ready()) {
+          readBatch(names, 0, std::make_shared<YAML::Node>(YAML::NodeType::Map));
+          return;
+        }
+        auto types = std::make_shared<Types::Request>();
+        types->names = *names;
+        request<Types>(types_client, types,
+        [this, names](const Types::Response::SharedPtr result) {
+          if (result->types.size() != names->size()) {
+            throw std::runtime_error("Partial parameter type response; draft left unchanged");
+          }
+          auto initialized = std::make_shared<std::vector<std::string>>();
+          for (std::size_t i = 0; i < names->size(); ++i) {
+            if (result->types[i] == rclcpp::ParameterType::PARAMETER_NOT_SET) {
+              uninitialized.push_back((*names)[i]);
+            } else {
+              initialized->push_back((*names)[i]);
+            }
+          }
+          readBatch(initialized, 0, std::make_shared<YAML::Node>(YAML::NodeType::Map));
+          }, true);
+    }, true);
   }
   void readBatch(
     const std::shared_ptr<std::vector<std::string>> & names, std::size_t offset,
@@ -280,6 +337,12 @@ struct RosInterface::Impl
         live.parameters.reset(YAML::Clone(*values));
         ++live.parameter_revision;
         live.status = "Configuration read; monitoring is passive";
+        if (!uninitialized.empty()) {
+          live.status += "; omitted uninitialized parameters:";
+          for (const auto & name : uninitialized) {
+            live.status += " " + name;
+          }
+        }
       }
       monitor(*values);
       return;
@@ -302,7 +365,7 @@ struct RosInterface::Impl
           }
         }
         readBatch(names, end, values);
-        });
+        }, true);
   }
   template<typename Message, typename Callback>
   rclcpp::SubscriptionBase::SharedPtr subscribe(const std::string & topic, Callback callback)
@@ -318,25 +381,52 @@ struct RosInterface::Impl
     if (found == graph.end()) {
       return;
     }
-    if (found->second.size() != 1) {
+    std::string target;
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      target = live.node;
+      if (!input) {live.output_mixed_types = found->second.size() > 1;}
+    }
+    const auto endpoints = input ? node->get_subscriptions_info_by_topic(topic) :
+      node->get_publishers_info_by_topic(topic);
+    std::string type;
+    for (const auto & endpoint : endpoints) {
+      const auto name = (endpoint.node_namespace() == "/" ? "/" : endpoint.node_namespace() + "/") +
+        endpoint.node_name();
+      if (name == target) {
+        if (!type.empty() && type != endpoint.topic_type()) {
+          type.clear(); break;
+        }
+        type = endpoint.topic_type();
+      }
+    }
+    if (type.empty() && found->second.size() == 1) {type = found->second.front();}
+    if (type.empty()) {
       std::lock_guard<std::mutex> lock(mutex);
       live.status = "Ambiguous velocity topic types: " + topic;
       return;
     }
-    const auto type = found->second.front();
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      if (velocity_subscriptions.count(input) &&
+        (input ? live.input_type : live.output_type) == type)
+      {
+        return;
+      }
+    }
     auto callback = [this, input](const geometry_msgs::msg::Twist & msg) {
         std::lock_guard<std::mutex> lock(mutex);
         (input ? live.input : live.output) = Velocity{msg.linear.x, msg.linear.y, msg.angular.z};
         (input ? input_time : output_time) = Clock::now();
       };
     if (type == "geometry_msgs/msg/Twist") {
-      subscriptions.push_back(subscribe<geometry_msgs::msg::Twist>(
-          topic, [callback](geometry_msgs::msg::Twist::ConstSharedPtr msg) {callback(*msg);}));
+      velocity_subscriptions[input] = subscribe<geometry_msgs::msg::Twist>(
+        topic, [callback](geometry_msgs::msg::Twist::ConstSharedPtr msg) {callback(*msg);});
     } else if (type == "geometry_msgs/msg/TwistStamped") {
-      subscriptions.push_back(subscribe<geometry_msgs::msg::TwistStamped>(
-          topic, [callback](geometry_msgs::msg::TwistStamped::ConstSharedPtr msg) {
-            callback(msg->twist);
-          }));
+      velocity_subscriptions[input] = subscribe<geometry_msgs::msg::TwistStamped>(
+        topic, [callback](geometry_msgs::msg::TwistStamped::ConstSharedPtr msg) {
+          callback(msg->twist);
+        });
     } else {
       return;
     }
@@ -360,12 +450,15 @@ struct RosInterface::Impl
         const double seconds =
         std::chrono::duration<double>(now - first_source_time[name]).count();
         status.hz = seconds > 0 && status.messages > 1 ? (status.messages - 1) / seconds : 0;
-        status.stamp_age = (node->now() - rclcpp::Time(msg->header.stamp)).seconds();
+        source_stamp[name] = rclcpp::Time(msg->header.stamp, RCL_ROS_TIME);
         }));
   }
   void monitor(const YAML::Node & p)
   {
     subscriptions.clear();
+    velocity_subscriptions.clear();
+    source_stamp.clear();
+    simulation_time.reset();
     input_time = {}; output_time = {}; state_time = {};
     source_time.clear();
     first_source_time.clear();
@@ -380,18 +473,37 @@ struct RosInterface::Impl
       live.output.reset();
       live.input_type.clear();
       live.output_type.clear();
+      live.input_topic.clear(); live.output_topic.clear(); live.state_topic.clear();
+      live.input_publishers = 0; live.output_publishers = 0; live.state_publishers = 0;
       live.action = "Unavailable";
       live.triggered_polygon.clear();
+    }
+    if (!monitoring_enabled || !p.IsMap()) {
+      return;
+    }
+    monitor_sim_time = boolValue(p, "use_sim_time", false);
+    if (monitor_sim_time && source_diagnostics) {
+      subscriptions.push_back(subscribe<rosgraph_msgs::msg::Clock>("/clock",
+        [this](rosgraph_msgs::msg::Clock::ConstSharedPtr message) {
+          simulation_time = rclcpp::Time(message->clock, RCL_ROS_TIME);
+        }));
     }
     auto resolved = [&](const std::string & role, const std::string & fallback) {
         auto it = active_overrides.find(role);
         return resolveTopic(
           target, it != active_overrides.end() && !it->second.empty() ? it->second : fallback);
       };
-    velocityTopic(resolved("input", stringValue(p, "cmd_vel_in_topic", "cmd_vel_smoothed")),
-                  true);
-    velocityTopic(resolved("output", stringValue(p, "cmd_vel_out_topic", "cmd_vel")), false);
+    const auto input_topic = resolved("input",
+        stringValue(p, "cmd_vel_in_topic", "cmd_vel_smoothed"));
+    const auto output_topic = resolved("output", stringValue(p, "cmd_vel_out_topic", "cmd_vel"));
     auto state_topic = resolved("state", stringValue(p, "state_topic"));
+    {
+      std::lock_guard<std::mutex> lock(mutex);
+      live.input_topic = input_topic; live.output_topic = output_topic;
+      live.state_topic = state_topic;
+    }
+    velocityTopic(input_topic, true);
+    velocityTopic(output_topic, false);
     if (!state_topic.empty()) {
       subscriptions.push_back(subscribe<nav2_msgs::msg::CollisionMonitorState>(
           state_topic, [this](nav2_msgs::msg::CollisionMonitorState::ConstSharedPtr msg) {
@@ -423,6 +535,7 @@ struct RosInterface::Impl
             live.polygons[name] = std::move(polygon);
           }));
     }
+    if (!source_diagnostics) {return;}
     for (const auto & name : identifiers(p, "observation_sources")) {
       auto source = parameter(p, name);
       const auto type = stringValue(source, "type", "scan");
@@ -473,14 +586,50 @@ struct RosInterface::Impl
         },
         options);
   }
+  void approachFootprints(const std::map<std::string, std::string> & topics)
+  {
+    for (auto it = approach_subscriptions.begin(); it != approach_subscriptions.end(); ) {
+      const auto requested = topics.find(it->first);
+      if (requested == topics.end() || active_approach_topics[it->first] != requested->second) {
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          live.approach_footprints.erase(it->first);
+        }
+        it = approach_subscriptions.erase(it);
+      } else {
+        ++it;
+      }
+    }
+    active_approach_topics = topics;
+    for (const auto & entry : topics) {
+      if (entry.second.empty() || approach_subscriptions.count(entry.first)) {
+        continue;
+      }
+      const auto name = entry.first;
+      approach_subscriptions[name] = subscribe<geometry_msgs::msg::PolygonStamped>(entry.second,
+          [this, name](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
+            LivePolygon polygon;
+            polygon.frame = msg->header.frame_id;
+            polygon.stamp = rclcpp::Time(msg->header.stamp);
+            polygon.received = Clock::now();
+            for (const auto & point : msg->polygon.points) {
+              polygon.points.push_back({point.x, point.y, point.z});
+            }
+            std::lock_guard<std::mutex> lock(mutex);
+            live.approach_footprints[name] = std::move(polygon);
+        });
+    }
+  }
   void tick()
   {
     try {
       std::string target, footprint_request;
-      bool refresh_request, read_request;
-      std::map<std::string, std::string> new_overrides;
+      bool refresh_request, read_request, monitoring_request;
+      std::map<std::string, std::string> new_overrides, approach_requests;
       {
         std::lock_guard<std::mutex> lock(mutex);
+        monitoring_request = desired_monitoring;
+        approach_requests = desired_approach_topics;
         target = desired_node;
         footprint_request = desired_footprint;
         refresh_request = want_refresh;
@@ -502,11 +651,14 @@ struct RosInterface::Impl
           it = pending.erase(it);
         } else if (Clock::now() > it->deadline) {
           it->cancel();
+          const auto service = it->configuration_service;
           it = pending.erase(it);
-          reading = false;
           lifecycle_pending = false;
-          std::lock_guard<std::mutex> lock(mutex);
-          live.status = "ROS request timed out; retry is available";
+          if (!service.empty()) {
+            reading = false;
+            std::lock_guard<std::mutex> lock(mutex);
+            live.status = "Configuration request timed out: " + service + "; retry is available";
+          }
         } else {
           ++it;
         }
@@ -514,6 +666,15 @@ struct RosInterface::Impl
       if (refresh_request || age(graph_time) > 5 || graph_time == Clock::time_point{}) {
         discover();
         graph_time = Clock::now();
+        if (monitoring_enabled) {
+          std::string input_topic, output_topic;
+          {
+            std::lock_guard<std::mutex> lock(mutex);
+            input_topic = live.input_topic; output_topic = live.output_topic;
+          }
+          if (!input_topic.empty()) {velocityTopic(input_topic, true);}
+          if (!output_topic.empty()) {velocityTopic(output_topic, false);}
+        }
       }
       bool available = list_client && get_client && list_client->service_is_ready() &&
         get_client->service_is_ready();
@@ -526,6 +687,7 @@ struct RosInterface::Impl
           live.lifecycle = "Unavailable";
           live.input.reset();
           live.output.reset();
+          input_time = {}; output_time = {}; state_time = {};
           live.parameters.reset();
           live.parameter_revision = 0;
           subscriptions.clear();
@@ -539,7 +701,8 @@ struct RosInterface::Impl
       if (read_request && available) {
         read();
       }
-      if (new_overrides != active_overrides) {
+      if (new_overrides != active_overrides || monitoring_request != monitoring_enabled) {
+        monitoring_enabled = monitoring_request;
         active_overrides = new_overrides;
         YAML::Node p;
         {
@@ -549,6 +712,12 @@ struct RosInterface::Impl
         if (p && p.IsMap()) {
           monitor(p);
         }
+      }
+      for (auto & entry : approach_requests) {
+        entry.second = resolveTopic(target, entry.second);
+      }
+      if (approach_requests != active_approach_topics) {
+        approachFootprints(approach_requests);
       }
       const auto resolved_footprint =
         target.empty() ? footprint_request : resolveTopic(target, footprint_request);
@@ -572,13 +741,40 @@ struct RosInterface::Impl
       live.input_age = age(input_time);
       live.output_age = age(output_time);
       live.state_age = age(state_time);
+      auto publishers = [&](const std::string & topic, const std::string & type) {
+          std::size_t count = 0;
+          if (topic.empty()) {return count;}
+          for (const auto & endpoint : node->get_publishers_info_by_topic(topic)) {
+            if (type.empty() || endpoint.topic_type() == type) {++count;}
+          }
+          return count;
+        };
+      live.input_publishers = publishers(live.input_topic, live.input_type);
+      live.output_publishers = publishers(live.output_topic, live.output_type);
+      live.state_publishers = publishers(live.state_topic, "nav2_msgs/msg/CollisionMonitorState");
+      const std::optional<double> now = monitor_sim_time ?
+        (simulation_time ? std::optional<double>(simulation_time->seconds()) : std::nullopt) :
+        std::optional<double>(system_clock.now().seconds());
+      live.clock_status = monitor_sim_time ?
+        (simulation_time ? "Monitor uses simulation time (/clock)" :
+        "Monitor uses simulation time; waiting for /clock") : "Monitor uses system time";
       for (auto & entry : live.sources) {
         auto & source = entry.second;
         source.age = age(source_time[entry.first]);
         source.publishers = node->count_publishers(source.topic);
-        source.timed_out = source_timeout[entry.first] > 0 &&
-          (source.age<0 || source.stamp_age + std::max(0.0, source.age)>
-          source_timeout[entry.first]);
+        const auto stamp = source_stamp.find(entry.first);
+        source.stamp_valid = now && stamp != source_stamp.end() && stamp->second.nanoseconds() != 0;
+        source.stamp_age = source.stamp_valid ? *now - stamp->second.seconds() : -1;
+        source.timeout_known = source_timeout[entry.first] == 0 || source.age < 0 ||
+          source.stamp_valid;
+        source.timed_out = source_timeout[entry.first] > 0 && source.timeout_known &&
+          (source.age<0 || source.stamp_age> source_timeout[entry.first]);
+        source.timing_status = source_timeout[entry.first] == 0 ? "Timeout disabled" :
+          !now ? "Cannot evaluate stamped age without the monitor clock" :
+          !source.stamp_valid ? "No usable sensor timestamp" :
+          std::abs(source.stamp_age) >
+          86400 ? "Timestamp differs greatly from monitor time; check clocks" :
+          source.stamp_age < 0 ? "Timestamp is ahead of monitor time" : "";
         const auto endpoints = node->get_publishers_info_by_topic(source.topic);
         source.qos = "subscriber best_effort/volatile; publishers:";
         for (const auto & endpoint : endpoints) {
@@ -599,8 +795,8 @@ struct RosInterface::Impl
   }
 };
 
-RosInterface::RosInterface(rclcpp::Node::SharedPtr node)
-: impl_(std::make_unique<Impl>(std::move(node))) {}
+RosInterface::RosInterface(rclcpp::Node::SharedPtr node, bool source_diagnostics)
+: impl_(std::make_unique<Impl>(std::move(node), source_diagnostics)) {}
 RosInterface::~RosInterface() = default;
 void RosInterface::selectNode(const std::string & name)
 {
@@ -612,6 +808,11 @@ void RosInterface::refresh()
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->want_refresh = true;
 }
+void RosInterface::setMonitoringEnabled(bool enabled)
+{
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->desired_monitoring = enabled;
+}
 void RosInterface::readConfiguration()
 {
   std::lock_guard<std::mutex> lock(impl_->mutex);
@@ -621,6 +822,11 @@ void RosInterface::setFootprintTopic(const std::string & topic)
 {
   std::lock_guard<std::mutex> lock(impl_->mutex);
   impl_->desired_footprint = topic;
+}
+void RosInterface::setApproachFootprintTopics(const std::map<std::string, std::string> & topics)
+{
+  std::lock_guard<std::mutex> lock(impl_->mutex);
+  impl_->desired_approach_topics = topics;
 }
 void RosInterface::setTopicOverride(const std::string & role, const std::string & topic)
 {

@@ -15,8 +15,11 @@ configured envelope and does not assert universal coverage.
 
 Use `config/examples/differential.yaml` to explore Forward, Reverse, Rotation and Fallback.
 Use the holonomic example to inspect direction sectors, including a reverse sector crossing
-±pi. In the Velocity Preview tab, choose a preset or adjust Vx/Vy/angular sliders. Strafe
-presets are disabled in nonholonomic mode. Click the coverage plot to set a preview velocity.
+±pi. In the Velocity Preview tab, choose a preset or adjust Vx/Vy/angular sliders. All
+inputs and presets remain available regardless of the selected zone. The simulated velocity
+is shared by all velocity zones, each evaluated with its own holonomic setting; nonholonomic
+zones ignore Vy. Results list each velocity zone. Select a velocity zone to inspect its
+coverage plot, and click the plot to set a preview velocity.
 The holonomic plot shows speed vs angular velocity at a selected direction slice.
 
 Coverage diagnostics partition the finite envelope at every range boundary and test

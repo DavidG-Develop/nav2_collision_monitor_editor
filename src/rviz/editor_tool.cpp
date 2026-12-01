@@ -42,8 +42,7 @@ void EditorTool::deactivate()
 void EditorTool::cancel()
 {
   if (session_) {
-    session_->preview_geometry.reset();
-    session_->notify();
+    session_->setPreviewGeometry(std::nullopt);
   }
   original_.clear();
   working_.clear();
@@ -69,6 +68,10 @@ int EditorTool::processMouseEvent(rviz_common::ViewportMouseEvent & event)
   }
   if (!session_ || session_->zone.empty()) {
     setStatus("Select an editor session and zone first.");
+    return 0;
+  }
+  if (session_->usesApproachFootprint(session_->zone)) {
+    setStatus("Approach geometry follows its footprint topic and is read-only.");
     return 0;
   }
   Ogre::Vector3 position;
@@ -101,7 +104,7 @@ int EditorTool::processMouseEvent(rviz_common::ViewportMouseEvent & event)
     point.y = std::round(point.y / session_->grid) * session_->grid;
   }
   const bool circle =
-    stringValue(parameter(session_->draft.parameters(), session_->zone), "type") == "circle";
+    stringValue(session_->zoneParameters(session_->zone), "type") == "circle";
   if (circle) {
     if (session_->edit_mode != 4) {
       setStatus("Circle center is the base-frame origin. Select Resize circle.");
@@ -109,11 +112,9 @@ int EditorTool::processMouseEvent(rviz_common::ViewportMouseEvent & event)
     }
     if (event.leftUp()) {
       const double radius = std::hypot(point.x, point.y);
-      session_->edit("Resize circle",
-        [this, radius](Configuration & c) {
-          setParameter(parameter(c.parameters(), session_->zone), "radius",
-                                    doubleNode(radius));
-                     });
+      session_->editZone("Resize circle", [radius](YAML::Node node) {
+          setParameter(node, "radius", doubleNode(radius));
+      });
     }
     return Render;
   }
@@ -129,8 +130,7 @@ int EditorTool::processMouseEvent(rviz_common::ViewportMouseEvent & event)
         creating_ = true;
       }
       working_.push_back(point);
-      session_->preview_geometry = working_;
-      session_->notify();
+      session_->setPreviewGeometry(working_);
     }
     return Render;
   }
@@ -171,7 +171,8 @@ int EditorTool::processMouseEvent(rviz_common::ViewportMouseEvent & event)
     }
     if (session_->edit_mode == 0 && nearest > threshold) {
       for (const auto & name : identifiers(session_->draft.parameters(), "polygons")) {
-        auto zone = parameter(session_->draft.parameters(), name);
+        auto zone = session_->zoneParameters(name);
+        if (!session_->editingZone().empty() && name != session_->editingZone()) {continue;}
         if (stringValue(zone, "type") != "polygon") {
           continue;
         }
@@ -203,8 +204,7 @@ int EditorTool::processMouseEvent(rviz_common::ViewportMouseEvent & event)
     } else if (vertex_ >= 0 && vertex_ < static_cast<int>(working_.size())) {
       working_[vertex_] = point;
     }
-    session_->preview_geometry = working_;
-    session_->notify();
+    session_->setPreviewGeometry(working_);
   }
   if (dragging_ && event.leftUp()) {
     finish();
@@ -219,6 +219,9 @@ int EditorTool::processKeyEvent(QKeyEvent *event, rviz_common::RenderPanel *)
   if (event->key() == Qt::Key_Escape) {
     cancel();
     return Render;
+  }
+  if (session_->usesApproachFootprint(session_->zone)) {
+    return 0;
   }
   if (event->key() == Qt::Key_Return || event->key() == Qt::Key_Enter) {
     finish();

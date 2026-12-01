@@ -6,6 +6,9 @@
 #include <thread>
 
 #include "geometry_msgs/msg/twist.hpp"
+#include "geometry_msgs/msg/polygon_stamped.hpp"
+#include "sensor_msgs/msg/laser_scan.hpp"
+#include "rosgraph_msgs/msg/clock.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
 #include "gtest/gtest.h"
 #include "nav2_collision_monitor_editor/ros_interface.hpp"
@@ -43,11 +46,14 @@ protected:
 };
 }  // namespace
 TEST_F(RosTest, DiscoveryReadMonitoringRestartAndShutdown) {
+  // Advertise parameter services without spinning them, as an unresponsive graph peer.
+  auto unrelated = std::make_shared<rclcpp::Node>("unresponsive_discovery_peer", "/isolated");
   auto monitor = std::make_shared<rclcpp::Node>("custom_monitor", "/robot1/navigation");
   monitor->declare_parameter("polygons", std::vector<std::string>{"Stop"});
   monitor->declare_parameter("observation_sources", std::vector<std::string>{"laser"});
   monitor->declare_parameter("base_frame_id", "custom_base");
   monitor->declare_parameter("source_timeout", 2.0);
+  monitor->declare_parameter("optional_points", rclcpp::ParameterType::PARAMETER_STRING);
   monitor->declare_parameter("custom_doubles", std::vector<double>{1.0, 2.0});
   monitor->declare_parameter("user_strings", std::vector<std::string>{"001", "true"});
   monitor->declare_parameter("Stop.type", "polygon");
@@ -87,11 +93,15 @@ TEST_F(RosTest, DiscoveryReadMonitoringRestartAndShutdown) {
     interface.readConfiguration();
     ASSERT_TRUE(until([&]() {return interface.snapshot().parameter_revision > 0;}));
     auto p = interface.snapshot().parameters;
+    EXPECT_FALSE(cm::parameter(p, "optional_points"));
+    EXPECT_NE(interface.snapshot().status.find("optional_points"), std::string::npos);
     EXPECT_EQ(cm::stringValue(p, "base_frame_id"), "custom_base");
     EXPECT_EQ(p["source_timeout"].Scalar(), "2.0");
     EXPECT_EQ(p["custom_doubles"][0].Scalar(), "1.0");
     EXPECT_EQ(p["user_strings"][0].Tag(), "!");
     EXPECT_EQ(cm::stringValue(p, "Stop.action_type"), "stop");
+    std::this_thread::sleep_for(std::chrono::milliseconds(3500));
+    EXPECT_EQ(interface.snapshot().status.find("Configuration read"), 0u);
     ASSERT_TRUE(until([&]() {
         geometry_msgs::msg::Twist in;
         in.linear.x = 0.5;
@@ -112,6 +122,20 @@ TEST_F(RosTest, DiscoveryReadMonitoringRestartAndShutdown) {
     EXPECT_EQ(live.input_type, "geometry_msgs/msg/Twist");
     EXPECT_EQ(live.output_type, "geometry_msgs/msg/TwistStamped");
     EXPECT_EQ(live.triggered_polygon, "Stop");
+    interface.setMonitoringEnabled(false);
+    ASSERT_TRUE(until([&]() {
+        return !interface.snapshot().input && !interface.snapshot().output;
+    }));
+    const auto revision = interface.snapshot().parameter_revision;
+    interface.readConfiguration();
+    ASSERT_TRUE(until([&]() {return interface.snapshot().parameter_revision > revision;}));
+    EXPECT_TRUE(interface.snapshot().sources.empty());
+    interface.setMonitoringEnabled(true);
+    ASSERT_TRUE(until([&]() {
+        geometry_msgs::msg::Twist sample;
+        input->publish(sample);
+        return interface.snapshot().input.has_value();
+    }));
     interface.selectNode("/robot1/navigation/missing");
     ASSERT_TRUE(until([&]() {return !interface.snapshot().connected;}));
     EXPECT_FALSE(interface.snapshot().input);
@@ -263,4 +287,200 @@ TEST(TopicResolution, NamespacesAbsoluteAndPrivate) {
   EXPECT_EQ(cm::RosInterface::resolveTopic("/robot/nav/monitor", "/input"), "/input");
   EXPECT_EQ(cm::RosInterface::resolveTopic("/robot/nav/monitor", "~/state"),
             "/robot/nav/monitor/state");
+}
+
+TEST_F(RosTest, DiscoverUnconfiguredNamespacedMonitor)
+{
+  rclcpp::NodeOptions options;
+  options.start_parameter_services(false);
+  auto monitor = std::make_shared<rclcpp::Node>("collision_monitor", "/nav", options);
+  auto rviz = std::make_shared<rclcpp::Node>("unconfigured_monitor_reader");
+  cm::RosInterface interface(rviz);
+  ASSERT_TRUE(until([&]() {
+      interface.refresh();
+      const auto candidates = interface.snapshot().candidates;
+      return std::find(candidates.begin(), candidates.end(), "/nav/collision_monitor") !=
+             candidates.end();
+  }));
+  EXPECT_FALSE(interface.snapshot().connected);
+}
+
+TEST_F(RosTest, ApproachFootprintsWorkWithoutDetailedMonitoring)
+{
+  auto node = std::make_shared<rclcpp::Node>("approach_reader", "/isolated/nav");
+  auto first = node->create_publisher<geometry_msgs::msg::PolygonStamped>("first_footprint", 1);
+  auto second = node->create_publisher<geometry_msgs::msg::PolygonStamped>("second_footprint", 1);
+  cm::RosInterface interface(node);
+  interface.setMonitoringEnabled(false);
+  interface.selectNode("/isolated/nav/custom_monitor");
+  interface.setApproachFootprintTopics({{"Approach", "first_footprint"},
+      {"OtherApproach", "/isolated/nav/second_footprint"}});
+  geometry_msgs::msg::PolygonStamped a, b;
+  a.header.frame_id = "first_frame";
+  b.header.frame_id = "second_frame";
+  geometry_msgs::msg::Point32 point;
+  point.x = 0.7; point.y = 0.3; point.z = 0.2;
+  a.polygon.points.assign(4, point);
+  b.polygon.points.assign(5, point);
+  ASSERT_TRUE(until([&]() {
+      first->publish(a); second->publish(b);
+      const auto live = interface.snapshot();
+      return live.approach_footprints.count("Approach") &&
+             live.approach_footprints.count("OtherApproach");
+  }));
+  auto live = interface.snapshot();
+  EXPECT_EQ(live.approach_footprints.at("Approach").frame, "first_frame");
+  EXPECT_EQ(live.approach_footprints.at("OtherApproach").points.size(), 5u);
+  EXPECT_FLOAT_EQ(live.approach_footprints.at("Approach").points.front().z, 0.2);
+  EXPECT_TRUE(live.sources.empty());
+  EXPECT_FALSE(live.footprint.has_value());
+  interface.setApproachFootprintTopics({{"Approach", "second_footprint"}});
+  ASSERT_TRUE(until([&]() {
+      first->publish(a); second->publish(b);
+      auto snapshot = interface.snapshot();
+      return snapshot.approach_footprints.count("OtherApproach") == 0 &&
+             snapshot.approach_footprints.count("Approach") &&
+             snapshot.approach_footprints.at("Approach").frame == "second_frame";
+  }));
+  interface.setApproachFootprintTopics({});
+  ASSERT_TRUE(until([&]() {return interface.snapshot().approach_footprints.empty();}));
+}
+
+TEST_F(RosTest, SensorAgesUseMonitorSimulationClockNotRvizWallClock)
+{
+  auto monitor = std::make_shared<rclcpp::Node>("clock_monitor", "/isolated");
+  monitor->set_parameter(rclcpp::Parameter("use_sim_time", true));
+  monitor->declare_parameter("polygons", std::vector<std::string>{});
+  monitor->declare_parameter("observation_sources", std::vector<std::string>{"laser"});
+  monitor->declare_parameter("laser.type", "scan");
+  monitor->declare_parameter("laser.topic", "/isolated/test_scan");
+  monitor->declare_parameter("source_timeout", 0.5);
+  auto scan = monitor->create_publisher<sensor_msgs::msg::LaserScan>("/isolated/test_scan", 1);
+  auto clock = monitor->create_publisher<rosgraph_msgs::msg::Clock>("/isolated/test_clock", 1);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(monitor);
+  std::thread server([&]() {executor.spin();});
+  struct Guard
+  {
+    std::function<void()> cleanup;
+    ~Guard() {cleanup();}
+  } guard{[&]() {executor.cancel(); server.join();}};
+  rclcpp::NodeOptions options;
+  options.arguments({"--ros-args", "-r", "/clock:=/isolated/test_clock"});
+  auto rviz = std::make_shared<rclcpp::Node>("wall_time_rviz", options);
+  ASSERT_GT(rviz->now().seconds(), 1000000000.0);
+  cm::RosInterface interface(rviz);
+  interface.selectNode("/isolated/clock_monitor");
+  ASSERT_TRUE(until([&]() {return interface.snapshot().connected;}));
+  interface.readConfiguration();
+  ASSERT_TRUE(until([&]() {return interface.snapshot().parameter_revision > 0;}));
+  sensor_msgs::msg::LaserScan message;
+  message.header.frame_id = "laser_frame";
+  message.header.stamp.sec = 99; message.header.stamp.nanosec = 900000000;
+  ASSERT_TRUE(until([&]() {
+      scan->publish(message);
+      auto snapshot = interface.snapshot();
+      return snapshot.sources.count("laser") && snapshot.sources.at("laser").messages > 0 &&
+             snapshot.sources.at("laser").age >= 0 && !snapshot.sources.at("laser").timeout_known;
+  }));
+  EXPECT_FALSE(interface.snapshot().sources.at("laser").timeout_known);
+  rosgraph_msgs::msg::Clock time;
+  time.clock.sec = 100;
+  ASSERT_TRUE(until([&]() {
+      clock->publish(time); scan->publish(message);
+      const auto status = interface.snapshot().sources.at("laser");
+      return status.stamp_valid && status.timeout_known && !status.timed_out;
+  }));
+  EXPECT_NEAR(interface.snapshot().sources.at("laser").stamp_age, 0.1, 1e-6);
+  time.clock.sec = 101;
+  ASSERT_TRUE(until([&]() {
+      clock->publish(time); scan->publish(message);
+      return interface.snapshot().sources.at("laser").timed_out;
+  }));
+  message.header.stamp.sec = 101; message.header.stamp.nanosec = 0;
+  ASSERT_TRUE(until([&]() {
+      clock->publish(time); scan->publish(message);
+      const auto status = interface.snapshot().sources.at("laser");
+      return status.stamp_valid && !status.timed_out;
+  }));
+}
+TEST_F(RosTest, MixedVelocityTopicsUseSelectedMonitorsEndpointType)
+{
+  auto monitor = std::make_shared<rclcpp::Node>("mixed_monitor", "/isolated");
+  monitor->declare_parameter("polygons", std::vector<std::string>{});
+  monitor->declare_parameter("observation_sources", std::vector<std::string>{});
+  monitor->declare_parameter("cmd_vel_in_topic", "mixed_input");
+  monitor->declare_parameter("cmd_vel_out_topic", "mixed_output");
+  auto expected_input = monitor->create_subscription<geometry_msgs::msg::TwistStamped>(
+    "mixed_input", 1, [](geometry_msgs::msg::TwistStamped::ConstSharedPtr) {});
+  auto expected_output = monitor->create_publisher<geometry_msgs::msg::TwistStamped>("mixed_output",
+    1);
+  auto other = std::make_shared<rclcpp::Node>("unrelated_publisher", "/isolated");
+  auto wrong_type = other->create_publisher<geometry_msgs::msg::Twist>("mixed_output", 1);
+  auto input = other->create_publisher<geometry_msgs::msg::TwistStamped>("mixed_input", 1);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(monitor);
+  std::thread server([&]() {executor.spin();});
+  struct Guard
+  {
+    std::function<void()> cleanup;
+    ~Guard() {cleanup();}
+  } guard{[&]() {executor.cancel(); server.join();}};
+  auto rviz = std::make_shared<rclcpp::Node>("mixed_reader");
+  cm::RosInterface interface(rviz);
+  interface.selectNode("/isolated/mixed_monitor");
+  ASSERT_TRUE(until([&]() {return interface.snapshot().connected;}));
+  interface.readConfiguration();
+  ASSERT_TRUE(until([&]() {
+      geometry_msgs::msg::TwistStamped command;
+      command.twist.linear.x = 0.3;
+      input->publish(command); expected_output->publish(command);
+      auto snapshot = interface.snapshot();
+      return snapshot.parameter_revision > 0 && snapshot.input && snapshot.output &&
+             snapshot.output_mixed_types && snapshot.output_publishers == 1;
+  }));
+  const auto snapshot = interface.snapshot();
+  EXPECT_EQ(snapshot.input_type, "geometry_msgs/msg/TwistStamped");
+  EXPECT_EQ(snapshot.output_type, "geometry_msgs/msg/TwistStamped");
+  EXPECT_EQ(snapshot.input_topic, "/isolated/mixed_input");
+  EXPECT_EQ(snapshot.output_topic, "/isolated/mixed_output");
+  EXPECT_EQ(snapshot.output_publishers, 1u);
+}
+
+TEST_F(RosTest, ReportOnlyModeDoesNotSubscribeToSensorStreams)
+{
+  auto monitor = std::make_shared<rclcpp::Node>("report_only_monitor", "/isolated");
+  monitor->declare_parameter("polygons", std::vector<std::string>{});
+  monitor->declare_parameter("observation_sources", std::vector<std::string>{"laser"});
+  monitor->declare_parameter("laser.type", "scan");
+  monitor->declare_parameter("laser.topic", "/isolated/report_only_scan");
+  monitor->declare_parameter("state_topic", "/isolated/report_only_state");
+  auto sensor = monitor->create_publisher<sensor_msgs::msg::LaserScan>("/isolated/report_only_scan",
+    1);
+  auto state = monitor->create_publisher<nav2_msgs::msg::CollisionMonitorState>(
+    "/isolated/report_only_state", 1);
+  rclcpp::executors::SingleThreadedExecutor executor;
+  executor.add_node(monitor);
+  std::thread server([&]() {executor.spin();});
+  struct Guard
+  {
+    std::function<void()> cleanup;
+    ~Guard() {cleanup();}
+  } guard{[&]() {executor.cancel(); server.join();}};
+  auto rviz = std::make_shared<rclcpp::Node>("report_only_reader");
+  cm::RosInterface interface(rviz, false);
+  interface.selectNode("/isolated/report_only_monitor");
+  ASSERT_TRUE(until([&]() {return interface.snapshot().connected;}));
+  interface.readConfiguration();
+  ASSERT_TRUE(until([&]() {
+      nav2_msgs::msg::CollisionMonitorState report;
+      report.action_type = nav2_msgs::msg::CollisionMonitorState::STOP;
+      report.polygon_name = "VelocityZone";
+      state->publish(report);
+      return interface.snapshot().action == "stop";
+  }));
+  const auto snapshot = interface.snapshot();
+  EXPECT_EQ(snapshot.triggered_polygon, "VelocityZone");
+  EXPECT_TRUE(snapshot.sources.empty());
+  EXPECT_EQ(sensor->get_subscription_count(), 0u);
 }

@@ -25,5 +25,8 @@ std::vector<Polygon> offsetPolygon(const Polygon & polygon, double margin);
 double enclosingRadius(const Polygon & polygon);
 double edgeDistance(Point point, Point a, Point b);
 std::vector<Point> triangulate(const Polygon & polygon);
+std::vector<Polygon> approachMotionPreview(
+  const Polygon & footprint, const Velocity & velocity, double horizon, double time_step,
+  std::size_t max_samples = 4);
 }  // namespace nav2_collision_monitor_editor
 #endif  // NAV2_COLLISION_MONITOR_EDITOR__POLYGON_GEOMETRY_HPP_

@@ -85,8 +85,8 @@ In an existing RViz session:
 
 ## Editing and deployment workflow
 
-Import native YAML or add zones and sources. Choose the configuration target separately
-from your installed ROS distribution. The Zones tab edits the selected parent or velocity
+Import native YAML or add zones and sources. The panel automatically uses your sourced
+ROS distribution (with the build distribution as fallback). The Zones tab edits the selected parent or velocity
 range; use Connection for node-level parameters. Italic property values are inherited
 upstream defaults, not explicit draft entries. Geometry operations act only when invoked.
 Invalid geometry remains visible and is never automatically repaired.

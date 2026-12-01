@@ -370,3 +370,149 @@ TEST(Compatibility, NativeDefaultsAndNoInventedFallback) {
   cm::applyDefaults(source, cm::sourceFields(cm::Distribution::Jazzy, source));
   EXPECT_FALSE(cm::parameter(source, "source_timeout"));
 }
+
+TEST(Geometry, ApproachPreviewMatchesNav2DiscreteMotion)
+{
+  const auto footprint = square();
+  // Upstream projects first, for each inclusive time <= horizon.
+  const auto forward = cm::approachMotionPreview(footprint, {1, 0, 0}, 0.5, 0.25);
+  ASSERT_EQ(forward.size(), 3u);
+  EXPECT_NEAR(forward.back()[0].x, footprint[0].x + 0.75, 1e-12);
+  EXPECT_NEAR(forward.back()[0].y, footprint[0].y, 1e-12);
+  EXPECT_NEAR(cm::signedArea(forward.back()), cm::signedArea(footprint), 1e-12);
+  const auto reverse = cm::approachMotionPreview(footprint, {-1, 0, 0}, 0.5, 0.25);
+  EXPECT_NEAR(reverse.back()[0].x, footprint[0].x - 0.75, 1e-12);
+  const auto lateral = cm::approachMotionPreview(footprint, {0, 1, 0}, 0.5, 0.25);
+  EXPECT_NEAR(lateral.back()[0].y, footprint[0].y + 0.75, 1e-12);
+  const auto rotation = cm::approachMotionPreview({{1, 0}}, {0, 0, std::acos(-1.0) / 2}, 1, 1);
+  ASSERT_EQ(rotation.size(), 2u);
+  EXPECT_NEAR(rotation.front()[0].x, 0, 1e-12);
+  EXPECT_NEAR(rotation.front()[0].y, 1, 1e-12);
+  EXPECT_NEAR(rotation.back()[0].x, -1, 1e-12);
+  const auto curve = cm::approachMotionPreview({{1, 0}}, {1, 0, std::acos(-1.0) / 2}, 1, 1);
+  EXPECT_NEAR(curve.back()[0].x, 0, 1e-12);
+  EXPECT_NEAR(curve.back()[0].y, 1, 1e-12);
+}
+TEST(Geometry, ApproachPreviewIsBoundedAndDoesNotMutateFootprint)
+{
+  const auto footprint = square();
+  EXPECT_TRUE(cm::approachMotionPreview(footprint, {}, 2, 0.1).empty());
+  EXPECT_EQ(cm::approachMotionPreview(footprint, {1, 0, 0}, 20, 0.1).size(), 4u);
+  EXPECT_THROW(cm::approachMotionPreview(footprint, {1, 0, 0}, 2, 0), std::invalid_argument);
+  EXPECT_THROW(cm::approachMotionPreview(footprint, {1, 0, 0}, 2, 0.00001), std::invalid_argument);
+  EXPECT_DOUBLE_EQ(footprint[0].x, -1);
+}
+
+TEST(Geometry, ApproachPreviewSamplesUniformTimesWithoutRoundingToSteps)
+{
+  const cm::Polygon marker{{0, 0}};
+  const auto samples = cm::approachMotionPreview(marker, {1, 0, 0}, 1.0, 0.1);
+  const auto all_steps = cm::approachMotionPreview(marker, {1, 0, 0}, 1.0, 0.1, 32);
+  ASSERT_EQ(samples.size(), 4u);
+  const double spacing = samples.back()[0].x / 4;
+  double previous_x = 0;
+  for (const auto & sample : samples) {
+    EXPECT_NEAR(sample[0].x - previous_x, spacing, 1e-12);
+    previous_x = sample[0].x;
+  }
+  EXPECT_NEAR(samples.back()[0].x, all_steps.back()[0].x, 1e-12);
+  const auto rotating = cm::approachMotionPreview({{1, 0}}, {0, 0, 1}, 1.0, 0.1);
+  ASSERT_EQ(rotating.size(), 4u);
+  const double angle_spacing = std::atan2(rotating.back()[0].y, rotating.back()[0].x) / 4;
+  double previous_angle = 0;
+  for (const auto & sample : rotating) {
+    const double angle = std::atan2(sample[0].y, sample[0].x);
+    EXPECT_NEAR(angle - previous_angle, angle_spacing, 1e-12);
+    EXPECT_NEAR(std::hypot(sample[0].x, sample[0].y), 1.0, 1e-12);
+    previous_angle = angle;
+  }
+}
+
+TEST(Yaml, CompactExportRemovesOnlyVerifiedDefaultsAndCleansKnownNumbers)
+{
+  auto config = cm::Configuration::parse(
+    "other:\n  ros__parameters: {precision: 0.59999999999999998}\n"
+    "monitor:\n  ros__parameters:\n    base_frame_id: base_footprint\n"
+    "    custom_precision: 0.29999999999999999\n    polygons: [Zone]\n"
+    "    observation_sources: [scan]\n"
+    "    Zone:\n      type: polygon\n      action_type: slowdown\n      enabled: true\n"
+    "      min_points: 4\n      slowdown_ratio: 0.5\n      visualize: true\n"
+    "      sources_names: [scan]\n"
+    "      points: '[[0.35000000000000003, 0.59999999999999998], "
+    "[0.35, -0.6], [-0.4, -0.6], [-0.4, 0.6]]'\n"
+    "    scan: {type: scan, topic: scan, enabled: true}\n");
+  const auto original = config.serialize();
+  const auto compact = cm::prepareExport(config, {true, true});
+  auto p = compact.parameters();
+  EXPECT_FALSE(cm::parameter(p, "base_frame_id"));
+  EXPECT_FALSE(cm::parameter(p, "Zone.enabled"));
+  EXPECT_FALSE(cm::parameter(p, "Zone.min_points"));
+  EXPECT_FALSE(cm::parameter(p, "Zone.slowdown_ratio"));
+  EXPECT_FALSE(cm::parameter(p, "Zone.sources_names"));
+  EXPECT_EQ(cm::stringValue(cm::parameter(p, "Zone"), "type"), "polygon");
+  EXPECT_EQ(cm::stringValue(cm::parameter(p, "Zone"), "action_type"), "slowdown");
+  EXPECT_TRUE(cm::parameter(p, "Zone.visualize").as<bool>());
+  EXPECT_EQ(cm::parameter(p, "custom_precision").Scalar(), "0.29999999999999999");
+  EXPECT_EQ(cm::parameter(p, "Zone.points").Scalar().find("0.35000000000000003"),
+    std::string::npos);
+  EXPECT_NE(cm::parameter(p, "Zone.points").Scalar().find("0.35"), std::string::npos);
+  EXPECT_NE(compact.serialize().find("precision: 0.59999999999999998"), std::string::npos);
+  EXPECT_EQ(config.serialize(), original);
+  EXPECT_EQ(cm::prepareExport(config, {}).serialize(), original);
+  EXPECT_FALSE(cm::hasErrors(cm::validate(compact)));
+  EXPECT_NE(compact.serialize(false), compact.serialize(true));
+}
+TEST(Yaml, ExportKeepsInvalidTypesUnknownPointsAndRequiredBounds)
+{
+  auto config = cm::Configuration::parse(
+    "monitor:\n  ros__parameters:\n    polygons: [Zone]\n    observation_sources: []\n"
+    "    points: '[[0.35000000000000003, 0.0]]'\n"
+    "    Zone: {type: circle, action_type: slowdown, slowdown_ratio: '0.5', "
+    "radius: 0.59999999999999998}\n");
+  auto compact = cm::prepareExport(config, {true, true});
+  EXPECT_EQ(cm::parameter(compact.parameters(), "Zone.slowdown_ratio").Tag(), "!");
+  EXPECT_EQ(cm::parameter(compact.parameters(), "Zone.radius").Scalar(), "0.6");
+  EXPECT_EQ(cm::parameter(compact.parameters(), "points").Scalar(), "[[0.35000000000000003, 0.0]]");
+  EXPECT_NE(compact.serialize().find("observation_sources"), std::string::npos);
+}
+
+TEST(Yaml, ChangesExportPreservesExplicitDefaultsAndReportsRemovals)
+{
+  const auto baseline = cm::Configuration::parse(
+    "monitor:\n  ros__parameters:\n    odom_frame_id: odom\n"
+    "    source_timeout: 0.29999999999999999\n    polygons: [A, B]\n"
+    "    custom: {old: 1, same: 2}\n");
+  auto draft = baseline;
+  auto p = draft.parameters();
+  p["custom"].remove("old");
+  p["custom"]["new"] = 3;
+  p["polygons"] = YAML::Load("[B, A]");
+  p["base_frame_id"] = "base_footprint";
+  std::vector<std::string> removed;
+  const auto changes = cm::changesOnlyExport(draft, baseline, {true, true}, &removed);
+  EXPECT_FALSE(cm::parameter(changes.parameters(), "odom_frame_id"));
+  EXPECT_FALSE(cm::parameter(changes.parameters(), "source_timeout"));
+  EXPECT_FALSE(cm::parameter(changes.parameters(), "custom.same"));
+  EXPECT_EQ(cm::parameter(changes.parameters(), "custom.new").as<int>(), 3);
+  EXPECT_EQ(cm::parameter(changes.parameters(), "base_frame_id").as<std::string>(),
+    "base_footprint");
+  EXPECT_EQ(cm::parameter(changes.parameters(), "polygons")[0].as<std::string>(), "B");
+  ASSERT_EQ(removed.size(), 1u);
+  EXPECT_EQ(removed[0], "custom.old");
+  EXPECT_EQ(cm::parameter(cm::prepareExport(draft, {}).parameters(), "odom_frame_id")
+    .as<std::string>(), "odom");
+}
+
+TEST(Yaml, ExportQosOptionOnlyFiltersSelectedNodeOverrides)
+{
+  auto config = cm::Configuration::parse(
+    "monitor:\n  ros__parameters:\n    qos_overrides: {custom: true}\n"
+    "    polygons: [Zone]\n    Zone: {polygon_subscribe_transient_local: true}\n"
+    "other:\n  ros__parameters:\n    qos_overrides: {keep: true}\n");
+  const auto filtered = cm::prepareExport(config, {false, false, false});
+  EXPECT_FALSE(cm::parameter(filtered.parameters(), "qos_overrides"));
+  EXPECT_TRUE(cm::parameter(filtered.parameters(), "Zone.polygon_subscribe_transient_local")
+    .as<bool>());
+  EXPECT_NE(filtered.serialize().find("keep: true"), std::string::npos);
+  EXPECT_TRUE(cm::parameter(config.parameters(), "qos_overrides"));
+}

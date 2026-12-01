@@ -6,6 +6,7 @@
 
 #include "QApplication"
 #include "QClipboard"
+#include "QCheckBox"
 #include "QComboBox"
 #include "QDoubleSpinBox"
 #include "QFormLayout"
@@ -13,6 +14,13 @@
 #include "QLabel"
 #include "QMouseEvent"
 #include "QPainter"
+#include "QPolygonF"
+#include "QPlainTextEdit"
+#include "QScrollBar"
+#include "QTextCursor"
+#include "QMenu"
+#include "QLineEdit"
+#include "QToolButton"
 #include "QPushButton"
 #include "QSignalBlocker"
 #include "QSlider"
@@ -23,6 +31,70 @@
 
 namespace nav2_collision_monitor_editor
 {
+QString monitorStatusText(const LiveSnapshot & live, bool enabled)
+{
+  if (!enabled) {return "Monitor status is off.";}
+  QString text = "Lifecycle: " + QString::fromStdString(live.lifecycle);
+  if (live.state_age < 0) {
+    text += "\nAction: No report received\nPolygon / reason: Not reported";
+    text += "\nWaiting for a CollisionMonitorState transition. This does not mean no zones match.";
+  } else {
+    text += "\nLast reported action: " + QString::fromStdString(live.action);
+    text += "\nReported polygon / reason: " +
+      QString::fromStdString(live.triggered_polygon.empty() ? "None" : live.triggered_polygon);
+    text += QString("\nReport received %1 s ago").arg(live.state_age, 0, 'f', 1);
+  }
+  return text;
+}
+QString formatParameterValue(const YAML::Node & value, const std::string & key)
+{
+  if (!value) {return "<unset>";}
+  if (key == "points") {
+    try {
+      QStringList coordinates;
+      for (const auto & point : readPoints(value)) {
+        coordinates << QString("[%1, %2]").arg(point.x, 0, 'g', 10).arg(point.y, 0, 'g', 10);
+      }
+      return "[" + coordinates.join(", ") + "]";
+    } catch (...) {
+    }
+  }
+  if (value.IsMap()) {return QString("%1 parameters").arg(value.size());}
+  if (value.IsScalar()) {
+    const auto text = value.Scalar();
+    if (value.Tag() != "!" && value.Tag() != "tag:yaml.org,2002:str" &&
+      text.find_first_of(".eE") != std::string::npos)
+    {
+      try {
+        return QString::number(value.as<double>(), 'g', 10);
+      } catch (...) {
+      }
+    }
+    return QString::fromStdString(text);
+  }
+  YAML::Emitter emitter;
+  emitter << YAML::Flow << value;
+  return QString::fromUtf8(emitter.c_str());
+}
+void updateReadOnlyText(QPlainTextEdit *editor, const QString & text)
+{
+  if (editor->toPlainText() == text) {
+    return;
+  }
+  const auto cursor = editor->textCursor();
+  const int position = cursor.position(), anchor = cursor.anchor();
+  const int vertical = editor->verticalScrollBar()->value();
+  const int horizontal = editor->horizontalScrollBar()->value();
+  QSignalBlocker block(editor);
+  editor->setPlainText(text);
+  auto restored = editor->textCursor();
+  const int length = static_cast<int>(text.size());
+  restored.setPosition(std::min(anchor, length));
+  restored.setPosition(std::min(position, length), QTextCursor::KeepAnchor);
+  editor->setTextCursor(restored);
+  editor->verticalScrollBar()->setValue(vertical);
+  editor->horizontalScrollBar()->setValue(horizontal);
+}
 namespace
 {
 QDoubleSpinBox * number(QWidget *parent, double value, double min = -1000, double max = 1000)
@@ -46,7 +118,16 @@ std::string dumpValue(const YAML::Node & node, ParameterType type)
   if (!node) {
     return "<unset>";
   }
-  return type == ParameterType::String && node.IsScalar() ? node.Scalar() : YAML::Dump(node);
+  if (type == ParameterType::Double && node.IsScalar()) {
+    try {
+      return QString::number(node.as<double>(), 'g', 10).toStdString();
+    } catch (...) {
+    }
+  }
+  if (type == ParameterType::String && node.IsScalar()) {return node.Scalar();}
+  YAML::Emitter emitter;
+  emitter << YAML::Flow << node;
+  return emitter.c_str();
 }
 }  // namespace
 ParameterTable::ParameterTable(QWidget *parent)
@@ -70,6 +151,8 @@ ParameterTable::ParameterTable(QWidget *parent)
         if (f.type == ParameterType::String) {
           value = item->text().toStdString();
           value.SetTag("!");
+        } else if (f.type == ParameterType::Double) {
+          value.reset(doubleNode(YAML::Load(item->text().toStdString()).as<double>()));
         } else {
           value.reset(YAML::Load(item->text().toStdString()));
         }
@@ -95,7 +178,8 @@ void ParameterTable::populate(const YAML::Node & node, const std::vector<Field> 
     if (!value) {
       value.reset(f.default_value);
     }
-    auto *key = new QTableWidgetItem(QString::fromStdString(f.key));
+    auto *key = new QTableWidgetItem(f.key == "sources_names" ? "Observation sources" :
+      QString::fromStdString(f.key));
     key->setFlags(key->flags() & ~Qt::ItemIsEditable);
     const auto help = QString::fromStdString(
         f.description + (f.runtime ? " Verified runtime callback; editor remains export-only." :
@@ -103,17 +187,71 @@ void ParameterTable::populate(const YAML::Node & node, const std::vector<Field> 
     key->setToolTip(help);
     key->setData(Qt::UserRole, help);
     setItem(row, 0, key);
-    auto *item = new QTableWidgetItem(QString::fromStdString(dumpValue(value, f.type)));
+    auto display = QString::fromStdString(dumpValue(value, f.type));
+    if (f.key == "points" && value) {display = formatParameterValue(value, f.key);}
+    auto *item = new QTableWidgetItem(display);
     auto font = item->font();
     font.setItalic(inherited);
     item->setFont(font);
     item->setToolTip(
-        help +
+        help + "\nStored value: " + QString::fromStdString(value ? emitYaml(value) : "<unset>") +
       (inherited ?
       "\nItalic: upstream default or absent; no parameter is inserted until edited." :
       ""));
     setItem(row, 1, item);
-    if (f.key == "type" || f.key == "action_type" || f.type == ParameterType::Boolean) {
+    if (f.key == "sources_names" && options) {
+      auto available = options(f);
+      auto selected = inherited ? available : identifiers(node, f.key);
+      for (const auto & name : selected) {
+        if (std::find(available.begin(), available.end(), name) == available.end()) {
+          available.push_back(name);
+        }
+      }
+      auto *choice = new QToolButton;
+      choice->setObjectName("zoneSourceSelection");
+      choice->setText(inherited ? "All node sources (default)" :
+        QString("%1 source(s) selected").arg(selected.size()));
+      choice->setToolTip("Nav2 sources_names: observation sources used by this zone. "
+        "The node-level observation_sources list defines the available sources.");
+      choice->setPopupMode(QToolButton::InstantPopup);
+      auto *menu = new QMenu(choice);
+      for (const auto & name : available) {
+        auto *action = menu->addAction(QString::fromStdString(name));
+        action->setCheckable(true);
+        action->setChecked(std::find(selected.begin(), selected.end(), name) != selected.end());
+      }
+      connect(menu, &QMenu::triggered, this, [this, menu, f](QAction *) {
+          std::vector<std::string> selected_names;
+          for (auto *action : menu->actions()) {
+            if (action->isChecked()) {selected_names.push_back(action->text().toStdString());}
+          }
+          if (edited) {edited(f.key, YAML::Node(selected_names));}
+      });
+      choice->setMenu(menu);
+      setCellWidget(row, 1, choice);
+    } else if (f.key == "topic" && f.type == ParameterType::String && options) {
+      auto *combo = new QComboBox;
+      combo->setObjectName("parameterTopic");
+      combo->setEditable(true);
+      combo->setInsertPolicy(QComboBox::NoInsert);
+      combo->setCompleter(nullptr);
+      for (const auto & topic : options(f)) {
+        combo->addItem(QString::fromStdString(topic));
+      }
+      const auto original = QString::fromStdString(value ? value.Scalar() : "");
+      combo->setEditText(original);
+      combo->setToolTip("Compatible discovered topics. You can also type a custom topic name.");
+      setCellWidget(row, 1, combo);
+      auto commit = [this, combo, f, original]() {
+          if (combo->currentText() != original && edited) {
+            YAML::Node topic(combo->currentText().trimmed().toStdString());
+            topic.SetTag("!");
+            edited(f.key, topic);
+          }
+        };
+      connect(combo->lineEdit(), &QLineEdit::editingFinished, this, commit);
+      connect(combo, qOverload<int>(&QComboBox::activated), this, [commit](int) {commit();});
+    } else if (f.key == "type" || f.key == "action_type" || f.type == ParameterType::Boolean) {
       auto *combo = new QComboBox();
       if (f.type == ParameterType::Boolean) {
         combo->addItems({"true", "false"});
@@ -176,6 +314,63 @@ void ParameterTable::showIssues(
           QString::fromStdString(result.explanation + " " + result.suggestion));
     }
   }
+}
+FootprintPreview::FootprintPreview(EditorSession *session, QWidget *parent)
+: QWidget(parent), session_(session)
+{
+  setObjectName("footprintPreview");
+  setMinimumSize(200, 180);
+  setMaximumHeight(260);
+  setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+}
+void FootprintPreview::paintEvent(QPaintEvent *event)
+{
+  (void)event;
+  QPainter painter(this);
+  painter.setRenderHint(QPainter::Antialiasing);
+  painter.fillRect(rect(), palette().base());
+  Polygon points;
+  std::string frame = session_->baseFrame();
+  if (session_->usesApproachFootprint(session_->zone)) {
+    points = session_->geometry();
+  } else if (!session_->manual_footprint.empty()) {
+    points = session_->manual_footprint;
+  } else if (session_->live.footprint) {
+    points = session_->live.footprint->points;
+    frame = session_->live.footprint->frame;
+  }
+  painter.setPen(palette().text().color());
+  if (points.empty()) {
+    painter.drawText(rect().adjusted(12, 12, -12, -12), Qt::AlignCenter | Qt::TextWordWrap,
+      "No footprint received. Select a topic and click Overlay, or enter manual geometry.");
+    return;
+  }
+  double min_x = points.front().x, max_x = min_x;
+  double min_y = points.front().y, max_y = min_y;
+  for (const auto & p : points) {
+    if (!std::isfinite(p.x) || !std::isfinite(p.y)) {return;}
+    min_x = std::min(min_x, p.x); max_x = std::max(max_x, p.x);
+    min_y = std::min(min_y, p.y); max_y = std::max(max_y, p.y);
+  }
+  const double scale = std::min((width() - 48) / std::max(0.01, max_x - min_x),
+      (height() - 56) / std::max(0.01, max_y - min_y));
+  auto screen = [&](Point p) {
+      return QPointF(width() / 2.0 + (p.x - (min_x + max_x) / 2) * scale,
+        height() / 2.0 - (p.y - (min_y + max_y) / 2) * scale);
+    };
+  QPolygonF outline;
+  for (const auto & p : points) {
+    outline << screen(p);
+  }
+  painter.setPen(QPen(QColor(160, 110, 230), 2));
+  painter.setBrush(QColor(160, 110, 230, 45));
+  painter.drawPolygon(outline);
+  painter.setPen(palette().mid().color());
+  const auto origin = screen({});
+  painter.drawLine(origin + QPointF(-6, 0), origin + QPointF(6, 0));
+  painter.drawLine(origin + QPointF(0, -6), origin + QPointF(0, 6));
+  painter.setPen(palette().text().color());
+  painter.drawText(8, height() - 8, "Footprint · " + QString::fromStdString(frame));
 }
 GeometryWidget::GeometryWidget(EditorSession *session, QWidget *parent)
 : QWidget(parent), session_(session)
@@ -339,8 +534,8 @@ void GeometryWidget::refresh()
   auto points = session_->geometry();
   table_->setRowCount(points.size());
   for (std::size_t row = 0; row < points.size(); ++row) {
-    table_->setItem(row, 0, new QTableWidgetItem(QString::number(points[row].x, 'g', 12)));
-    table_->setItem(row, 1, new QTableWidgetItem(QString::number(points[row].y, 'g', 12)));
+    table_->setItem(row, 0, new QTableWidgetItem(QString::number(points[row].x, 'g', 10)));
+    table_->setItem(row, 1, new QTableWidgetItem(QString::number(points[row].y, 'g', 10)));
   }
   if (session_->vertex >= 0 && session_->vertex < table_->rowCount()) {
     table_->setCurrentCell(session_->vertex, 0);
@@ -349,7 +544,21 @@ void GeometryWidget::refresh()
   for (const auto & error : geometryErrors(points)) {
     errors << QString::fromStdString(error);
   }
-  error_->setText(errors.join("; "));
+  const bool dynamic = session_->usesApproachFootprint(session_->zone);
+  if (dynamic) {
+    const auto detail = session_->approach_status.find(session_->zone);
+    error_->setText(detail == session_->approach_status.end() ?
+      "Waiting for configured approach footprint topic. Coordinates are read-only." :
+      QString::fromStdString(detail->second));
+  } else {
+    error_->setText(errors.join("; "));
+  }
+  table_->setEditTriggers(dynamic ? QAbstractItemView::NoEditTriggers :
+    QAbstractItemView::DoubleClicked | QAbstractItemView::EditKeyPressed);
+  for (auto *button : findChildren<QPushButton *>()) {
+    button->setEnabled(!dynamic || button->text() == "Copy");
+  }
+  operation_->setEnabled(!dynamic);
   const bool circle = stringValue(session_->selectedGeometryNode(), "type") == "circle";
   setEnabled(!circle && !session_->zone.empty());
   setToolTip(circle ? "Circle is centered at the origin. Edit radius in zone properties or use "
@@ -370,7 +579,7 @@ void CoveragePlot::paintEvent(QPaintEvent * event)
   (void)event;
   QPainter painter(this);
   painter.fillRect(rect(), palette().base());
-  const auto zone = parameter(session_->draft.parameters(), session_->zone);
+  const auto zone = session_->zoneParameters(session_->zone);
   if (stringValue(zone, "type") != "velocity_polygon") {
     painter.setPen(palette().text().color());
     painter.drawText(rect(), Qt::AlignCenter, "Select a velocity_polygon zone");
@@ -419,7 +628,7 @@ void CoveragePlot::mousePressEvent(QMouseEvent *event)
     return;
   }
   const bool holonomic =
-    boolValue(parameter(session_->draft.parameters(), session_->zone), "holonomic");
+    boolValue(session_->zoneParameters(session_->zone), "holonomic");
   const auto e = session_->envelope;
   const double min_l = holonomic ? std::max(0.0, e.linear_min) : e.linear_min;
   const double l =
@@ -435,13 +644,17 @@ VelocityWidget::VelocityWidget(EditorSession *session, QWidget *parent)
   auto *form = new QFormLayout;
   layout->addLayout(form);
   x_ = number(this, 0);
+  x_->setObjectName("previewVx");
   y_ = number(this, 0);
+  y_->setObjectName("previewVy");
   theta_ = number(this, 0);
+  theta_->setObjectName("previewOmega");
   const std::vector<std::pair<QString, QDoubleSpinBox *>> inputs{
     {"Vx [m/s]", x_}, {"Vy [m/s]", y_}, {"ω [rad/s]", theta_}};
   for (const auto & input : inputs) {
     auto *row = new QHBoxLayout;
     auto *slider = new QSlider(Qt::Horizontal, this);
+    slider->setObjectName(input.second->objectName() + "Slider");
     slider->setRange(-200, 200);
     row->addWidget(slider);
     row->addWidget(input.second);
@@ -462,6 +675,34 @@ VelocityWidget::VelocityWidget(EditorSession *session, QWidget *parent)
         session_->notify();
             });
   }
+  auto *zero = new QPushButton("Zero all", this);
+  zero->setObjectName("zeroPreviewVelocity");
+  zero->setToolTip("Reset all simulated velocity components to zero.");
+  layout->addWidget(zero);
+  connect(zero, &QPushButton::clicked, this, [this]() {
+      session_->velocity = {};
+      refresh();
+      session_->notify();
+  });
+  auto *approach = new QCheckBox("Show dashed approach motion (all approach zones)", this);
+  approach->setToolTip(
+    "Each approach zone uses its own time_before_collision and simulation_time_step. "
+    "Visualization only; no obstacle collision or safety prediction.");
+  approach->setObjectName("showApproachPreview");
+  layout->addWidget(approach);
+  connect(approach, &QCheckBox::toggled, this, [this](bool enabled) {
+      session_->show_approach_preview = enabled;
+      session_->notify();
+  });
+  auto *preview_source = new QComboBox(this);
+  preview_source->setObjectName("approachVelocitySource");
+  preview_source->addItems({"Approach preview: simulated velocity",
+      "Approach preview: live input"});
+  layout->addWidget(preview_source);
+  connect(preview_source, qOverload<int>(&QComboBox::currentIndexChanged), this, [this](int index) {
+      session_->approach_use_live_velocity = index == 1;
+      session_->notify();
+  });
   auto *presets = new QComboBox(this);
   presets->addItems({"Stopped", "Forward", "Reverse", "Rotate left", "Rotate right",
       "Strafe left", "Strafe right"});
@@ -469,10 +710,6 @@ VelocityWidget::VelocityWidget(EditorSession *session, QWidget *parent)
   connect(presets, qOverload<int>(&QComboBox::activated), this,
     [this](int index)
     {
-      const auto zone = parameter(session_->draft.parameters(), session_->zone);
-      if (index >= 5 && !boolValue(zone, "holonomic")) {
-        return;
-      }
       const std::vector<Velocity> values{{}, {0.3, 0, 0}, {-0.3, 0, 0},
         {0, 0, 0.5}, {0, 0, -0.5}, {0, 0.3, 0},
         {0, -0.3, 0}};
@@ -504,7 +741,12 @@ VelocityWidget::VelocityWidget(EditorSession *session, QWidget *parent)
   auto *direction = number(this, 0, -std::acos(-1.0), std::acos(-1.0));
   envelope->addRow("Holonomic direction slice [rad]", direction);
   plot_ = new CoveragePlot(session_, this);
+  auto *show_coverage = new QCheckBox("Show sampled coverage plot (optional)", this);
+  show_coverage->setObjectName("showCoveragePlot");
+  layout->addWidget(show_coverage);
   layout->addWidget(plot_);
+  plot_->hide();
+  connect(show_coverage, &QCheckBox::toggled, plot_, &QWidget::setVisible);
   plot_->picked = [this](Velocity v)
     {
       session_->velocity = v;
@@ -523,44 +765,54 @@ void VelocityWidget::refresh()
   x_->setValue(session_->velocity.x);
   y_->setValue(session_->velocity.y);
   theta_->setValue(session_->velocity.theta);
-  const auto zone = parameter(session_->draft.parameters(), session_->zone);
-  const bool holonomic = boolValue(zone, "holonomic");
-  y_->setEnabled(holonomic);
-  auto *presets = findChild<QComboBox *>("velocityPresets");
-  presets->setItemData(5, holonomic ? QVariant() : QVariant(0), Qt::UserRole - 1);
-  presets->setItemData(6, holonomic ? QVariant() : QVariant(0), Qt::UserRole - 1);
-  auto selection = evaluateVelocity(zone, session_->velocity, session_->draft.target,
-                                    session_->previous_selection[session_->zone]);
-  session_->previous_selection[session_->zone] = selection.selected;
-  QStringList matches;
-  for (const auto & name : selection.matches) {
-    matches << QString::fromStdString(name);
+  for (auto *input : {x_, y_, theta_}) {
+    auto *slider = findChild<QSlider *>(input->objectName() + "Slider");
+    QSignalBlocker block(slider);
+    slider->setValue(static_cast<int>(std::clamp(input->value() * 100.0, -200.0, 200.0)));
   }
-  QString text = QString(
-                     "OFFLINE SIMULATION\nV=(%1, %2, %3)\nSpeed=%4 m/s, direction=%5 "
-                     "rad\nMatches in priority order: %6\nSelected: %7%8")
-    .arg(session_->velocity.x)
-    .arg(session_->velocity.y)
-    .arg(session_->velocity.theta)
-    .arg(selection.speed)
-    .arg(selection.direction)
-    .arg(matches.join(", "))
-    .arg(QString::fromStdString(selection.selected.value_or("none")))
-    .arg(selection.retained ? " (retained after no match)" : "");
-  if (stringValue(zone, "type") == "velocity_polygon") {
-    try {
-      auto coverage = analyzeCoverage(zone, session_->envelope);
-      text += QString(
-                  "\nPartition probes: %1; uncovered %2; overlaps %3\nStationary: %4; last range "
-                  "covers envelope: %5")
-        .arg(coverage.samples)
-        .arg(coverage.uncovered)
-        .arg(coverage.overlapping)
-        .arg(coverage.stationary ? "covered" : "uncovered")
-        .arg(coverage.last_covers_envelope ? "yes" : "no");
-    } catch (const std::exception & e) {
-      text += "\n" + QString::fromUtf8(e.what());
+  auto *approach = findChild<QCheckBox *>("showApproachPreview");
+  auto *preview_source = findChild<QComboBox *>("approachVelocitySource");
+  QSignalBlocker ba(approach), bp(preview_source);
+  approach->setChecked(session_->show_approach_preview);
+  preview_source->setCurrentIndex(session_->approach_use_live_velocity ? 1 : 0);
+  const auto zone = session_->zoneParameters(session_->zone);
+  const QString explanation =
+    "Global offline preview velocity. Each velocity polygon uses its own holonomic setting; "
+    "non-holonomic polygons ignore Vy. No velocity commands are published.";
+  y_->setToolTip(explanation);
+  findChild<QSlider *>("previewVySlider")->setToolTip(explanation);
+  QString text = QString("OFFLINE SIMULATION (all velocity zones)\nV=(%1, %2, %3)\n"
+      "Resultant speed=%4 m/s, direction=%5 rad")
+    .arg(session_->velocity.x).arg(session_->velocity.y).arg(session_->velocity.theta)
+    .arg(std::hypot(session_->velocity.x, session_->velocity.y))
+    .arg(std::atan2(session_->velocity.y, session_->velocity.x));
+  bool found = false;
+  for (const auto & name : identifiers(session_->draft.parameters(), "polygons")) {
+    const auto candidate = session_->zoneParameters(name);
+    if (stringValue(candidate, "type") != "velocity_polygon") {
+      continue;
     }
+    found = true;
+    auto selection = evaluateVelocity(candidate, session_->velocity, session_->draft.target,
+        session_->previous_selection[name]);
+    session_->previous_selection[name] = selection.selected;
+    QStringList matches;
+    for (const auto & match : selection.matches) {
+      matches << QString::fromStdString(match);
+    }
+    text += "\n\n" + QString::fromStdString(name) +
+      (boolValue(candidate, "holonomic") ? " (holonomic)" : " (non-holonomic; Vy ignored)");
+    text += "\nMatches in priority order: " + matches.join(", ") +
+      "\nSelected: " + QString::fromStdString(selection.selected.value_or("none")) +
+      (selection.retained ? " (retained after no match)" : "");
+  }
+  if (!found) {
+    text += "\nNo velocity_polygon zones configured. Static zones do not change with velocity.";
+  }
+  if (stringValue(zone, "type") == "velocity_polygon") {
+    text += "\n\nFor exact coverage checks, use Validate draft.";
+  } else {
+    text += "\n\nSelect a velocity_polygon zone to inspect its coverage plot.";
   }
   result_->setText(text);
   plot_->update();

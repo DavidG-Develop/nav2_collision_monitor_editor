@@ -268,4 +268,58 @@ std::vector<Point> triangulate(const Polygon & polygon)
   triangles.insert(triangles.end(), remaining.begin(), remaining.end());
   return triangles;
 }
+std::vector<Polygon> approachMotionPreview(
+  const Polygon & footprint, const Velocity & velocity, double horizon, double time_step,
+  std::size_t max_samples)
+{
+  if (!std::isfinite(horizon) || horizon < 0 || !std::isfinite(time_step) || time_step <= 0 ||
+    !std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.theta) ||
+    max_samples == 0 || max_samples > 32)
+  {
+    throw std::invalid_argument("Invalid approach preview time, velocity, or sample limit");
+  }
+  if (footprint.size() > 512) {
+    throw std::invalid_argument("Approach preview supports at most 512 footprint vertices");
+  }
+  if (footprint.empty() || (velocity.x == 0 && velocity.y == 0 && velocity.theta == 0)) {
+    return {};
+  }
+  std::size_t steps = 0;
+  // Match Nav2's inclusive loop: project by dt before evaluating each simulated pose.
+  for (double time = 0; time <= horizon; time += time_step) {
+    if (++steps > 4096) {
+      throw std::invalid_argument("Approach preview omitted: more than 4096 simulation steps");
+    }
+  }
+  const auto samples = std::min(max_samples, steps);
+  std::vector<Polygon> result;
+  result.reserve(samples);
+  Point position{};
+  double yaw = 0;
+  auto projected_velocity = velocity;
+  const double angle = velocity.theta * time_step;
+  const double cosine = std::cos(angle), sine = std::sin(angle);
+  for (std::size_t step = 1; step <= steps; ++step) {
+    const auto previous_position = position;
+    const double previous_yaw = yaw;
+    const auto previous_velocity = projected_velocity;
+    position.x += projected_velocity.x * time_step;
+    position.y += projected_velocity.y * time_step;
+    yaw += angle;
+    const double vx = projected_velocity.x * cosine - projected_velocity.y * sine;
+    projected_velocity.y = projected_velocity.x * sine + projected_velocity.y * cosine;
+    projected_velocity.x = vx;
+    const double next_sample = static_cast<double>((result.size() + 1) * steps) / samples;
+    if (static_cast<double>(step) >= next_sample) {
+      // Sample equal elapsed times within the upstream piecewise-linear pose projection.
+      // Interpolate the rigid pose, never the footprint's shape or size.
+      const double fraction = next_sample - static_cast<double>(step - 1);
+      const Point sample_position{
+        previous_position.x + previous_velocity.x * time_step * fraction,
+        previous_position.y + previous_velocity.y * time_step * fraction};
+      result.push_back(transform(footprint, sample_position, previous_yaw + angle * fraction));
+    }
+  }
+  return result;
+}
 }  // namespace nav2_collision_monitor_editor

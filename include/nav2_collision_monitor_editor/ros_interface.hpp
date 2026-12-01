@@ -31,6 +31,8 @@ struct SourceStatus
   double stamp_age{-1};
   bool tf_available{false};
   bool timed_out{false};
+  bool timeout_known{false}, stamp_valid{false};
+  std::string timing_status;
 };
 struct LiveSnapshot
 {
@@ -38,12 +40,16 @@ struct LiveSnapshot
   std::map<std::string, std::vector<std::string>> topics;
   std::map<std::string, SourceStatus> sources;
   std::map<std::string, LivePolygon> polygons;
+  std::map<std::string, LivePolygon> approach_footprints;
   std::optional<LivePolygon> footprint;
   std::optional<Velocity> input, output;
   double input_age{-1}, output_age{-1}, state_age{-1};
   std::string node, status{"Offline"}, lifecycle{"Unavailable"};
   std::string action{"Unavailable"}, triggered_polygon;
   std::string input_type, output_type;
+  std::string input_topic, output_topic, state_topic, clock_status;
+  std::size_t input_publishers{0}, output_publishers{0}, state_publishers{0};
+  bool output_mixed_types{false};
   YAML::Node parameters;
   std::size_t parameter_revision{0};
   bool connected{false};
@@ -56,14 +62,16 @@ std::vector<ValidationResult> validateConnected(
 class RosInterface
 {
 public:
-  explicit RosInterface(rclcpp::Node::SharedPtr node);
+  explicit RosInterface(rclcpp::Node::SharedPtr node, bool source_diagnostics = true);
   ~RosInterface();
   RosInterface(const RosInterface &) = delete;
   RosInterface & operator=(const RosInterface &) = delete;
   void selectNode(const std::string & fully_qualified_name);
   void refresh();
   void readConfiguration();
+  void setMonitoringEnabled(bool enabled);
   void setFootprintTopic(const std::string & topic);
+  void setApproachFootprintTopics(const std::map<std::string, std::string> & topics);
   void setTopicOverride(const std::string & role, const std::string & topic);
   LiveSnapshot snapshot() const;
   static std::string resolveTopic(const std::string & node, const std::string & topic);
