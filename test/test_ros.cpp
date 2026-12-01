@@ -415,7 +415,17 @@ TEST_F(RosTest, MixedVelocityTopicsUseSelectedMonitorsEndpointType)
     "mixed_input", 1, [](geometry_msgs::msg::TwistStamped::ConstSharedPtr) {});
   auto expected_output = monitor->create_publisher<geometry_msgs::msg::TwistStamped>("mixed_output",
     1);
-  auto other = std::make_shared<rclcpp::Node>("unrelated_publisher", "/isolated");
+  // Fast DDS requires one type per topic within a participant. Model an unrelated
+  // process using its own context/participant while keeping the mixed ROS graph.
+  auto other_context = std::make_shared<rclcpp::Context>();
+  other_context->init(0, nullptr);
+  struct ContextGuard
+  {
+    rclcpp::Context::SharedPtr context;
+    ~ContextGuard() {context->shutdown("Mixed-topic fixture finished");}
+  } context_guard{other_context};
+  auto other = std::make_shared<rclcpp::Node>("unrelated_publisher", "/isolated",
+      rclcpp::NodeOptions().context(other_context));
   auto wrong_type = other->create_publisher<geometry_msgs::msg::Twist>("mixed_output", 1);
   auto input = other->create_publisher<geometry_msgs::msg::TwistStamped>("mixed_input", 1);
   rclcpp::executors::SingleThreadedExecutor executor;
