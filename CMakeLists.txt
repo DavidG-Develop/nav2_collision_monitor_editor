@@ -80,7 +80,7 @@ install(TARGETS editor_core editor_ros editor_plugins editor_demo
   EXPORT export_editor ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config launch docs DESTINATION share/${PROJECT_NAME})
-install(FILES LICENSE README.md CHANGELOG.rst DESTINATION share/${PROJECT_NAME})
+install(FILES LICENSE README.md DESTINATION share/${PROJECT_NAME})
 
 if(BUILD_TESTING)
   find_package(ament_cmake_gtest REQUIRED)

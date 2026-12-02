@@ -4,6 +4,10 @@ RViz2 panel, display and viewport tool for configuring Nav2 Collision Monitor.
 Create and edit zones, preview velocity polygons, read a running monitor and export
 native ROS parameter YAML. No simulator, Nav2 fork or custom messages required.
 
+![Collision Monitor Editor in RViz2](docs/screenshots/jazzy-rviz.png)
+
+*Velocity polygon selection and dashed approach motion preview in RViz2.*
+
 ## Distribution support
 
 | ROS 2 | CI |
