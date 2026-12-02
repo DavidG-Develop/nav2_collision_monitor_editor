@@ -85,25 +85,7 @@ preserved. Changes-only overlays cannot delete earlier parameters; removals are 
 YAML comments, formatting and anchors are not preserved. Export never applies changes
 to the running monitor; deploy through your normal launch/configuration workflow.
 
-## Demo and tests
+## Contributions
 
-```bash
-ros2 launch nav2_collision_monitor_editor demo.launch.py
-# Optional actual monitor with isolated synthetic commands:
-ros2 launch nav2_collision_monitor_editor demo.launch.py \
-  run_monitor:=true publish_demo_velocity:=true
-
-colcon test --packages-select nav2_collision_monitor_editor --return-code-on-test-failure
-colcon test-result --verbose
-```
-
-The demo uses `/collision_editor_demo` topics. Synthetic velocity publishing is off by
-default. Latest local Jazzy checks: 169 reported tests passed with each DDS implementation,
-and real RViz initialization passed. Lyrical/Rolling still require successful CI reruns.
-
-This is a development tool, not a certified safety system. The editor does not write
-live parameters, change lifecycle state or publish robot velocity commands. Validation
-checks configuration consistency; it does not establish robot safety.
-
-Contributions: include regression tests and the distributions actually tested.
+Include regression tests and the distributions actually tested.
 Licensed under [Apache 2.0](LICENSE).
