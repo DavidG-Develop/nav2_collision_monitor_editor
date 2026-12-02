@@ -1,0 +1,12 @@
+name: ROS 2 Jazzy
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yaml
+    with:
+      distro: jazzy
+      image: ros:jazzy-ros-base-noble
+      nav2_branch: jazzy

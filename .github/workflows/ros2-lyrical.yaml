@@ -1,0 +1,12 @@
+name: ROS 2 Lyrical
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  build:
+    uses: ./.github/workflows/ci.yaml
+    with:
+      distro: lyrical
+      image: ros:lyrical-ros-base-resolute
+      nav2_branch: lyrical
