@@ -6,7 +6,6 @@ find_package(rviz_common REQUIRED)
 find_package(rviz_rendering REQUIRED)
 find_package(pluginlib REQUIRED)
 find_package(rclcpp REQUIRED)
-find_package(rclcpp_components REQUIRED)
 find_package(geometry_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(rosgraph_msgs REQUIRED)
@@ -62,21 +61,10 @@ target_link_libraries(editor_plugins PUBLIC editor_ros rviz_common::rviz_common
   rviz_rendering::rviz_rendering pluginlib::pluginlib Qt${EDITOR_QT_MAJOR}::Widgets)
 pluginlib_export_plugin_description_file(rviz_common plugins.xml)
 
-add_library(editor_demo SHARED src/ros/demo_environment.cpp)
-target_include_directories(editor_demo PUBLIC
-  $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
-  $<INSTALL_INTERFACE:include>)
-target_compile_features(editor_demo PUBLIC cxx_std_17)
-target_link_libraries(editor_demo PUBLIC rclcpp::rclcpp rclcpp_components::component
-  ${geometry_msgs_TARGETS} ${sensor_msgs_TARGETS})
-rclcpp_components_register_node(editor_demo
-  PLUGIN "nav2_collision_monitor_editor::DemoEnvironment"
-  EXECUTABLE demo_environment)
-
-foreach(target editor_core editor_ros editor_plugins editor_demo)
+foreach(target editor_core editor_ros editor_plugins)
   target_compile_options(${target} PRIVATE -Wall -Wextra -Wpedantic)
 endforeach()
-install(TARGETS editor_core editor_ros editor_plugins editor_demo
+install(TARGETS editor_core editor_ros editor_plugins
   EXPORT export_editor ARCHIVE DESTINATION lib LIBRARY DESTINATION lib RUNTIME DESTINATION bin)
 install(DIRECTORY include/ DESTINATION include)
 install(DIRECTORY config launch docs DESTINATION share/${PROJECT_NAME})
@@ -101,6 +89,6 @@ if(BUILD_TESTING)
   ament_cpplint(FILTERS -legal/copyright)
 endif()
 ament_export_targets(export_editor HAS_LIBRARY_TARGET)
-ament_export_dependencies(rclcpp rclcpp_components geometry_msgs sensor_msgs rosgraph_msgs nav2_msgs lifecycle_msgs
+ament_export_dependencies(rclcpp geometry_msgs sensor_msgs rosgraph_msgs nav2_msgs lifecycle_msgs
   rcl_interfaces rviz_common rviz_rendering pluginlib yaml_cpp_vendor yaml-cpp Boost Threads)
 ament_package()

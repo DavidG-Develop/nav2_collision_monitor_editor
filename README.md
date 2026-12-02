@@ -42,7 +42,7 @@ Or add the plugins to an existing RViz session:
 - **Displays → Add:** `nav2_collision_monitor_editor/EditorDisplay`
 - **Tools → +:** `nav2_collision_monitor_editor/EditorTool`
 
-Choose how to load your configuration:
+The editor starts with an empty draft. Choose how to load your configuration:
 
 - **From a file:** click **Import**, select your Collision Monitor YAML or full
   `nav2_params.yaml`, then select the monitor configuration if the file contains several.

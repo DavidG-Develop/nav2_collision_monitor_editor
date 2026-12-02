@@ -1,125 +1,58 @@
 Panels:
-  - Class: rviz_common/Displays
-    Help Height: 138
-    Name: Displays
-    Property Tree Widget:
-      Expanded: ~
-      Splitter Ratio: 0.5
-    Tree Height: 580
-  - ApproachLiveVelocity: false
-    ApproachPreview: true
-    Class: nav2_collision_monitor_editor/EditorPanel
-    Colors: ~
-    Draft: "/nav/collision_monitor:\n  ros__parameters:\n    /bond_disable_heartbeat_timeout: true\n    CircleZone:\n      action_type: \"limit\"\n      angular_limit: 0.34999999999999998\n      enabled: true\n      linear_limit: 0.25\n      min_points: 3\n      polygon_pub_topic: \"collision_monitor/circle\"\n      polygon_subscribe_transient_local: false\n      radius: 0.59999999999999998\n      sources_names:\n        - \"sick_front\"\n        - \"sick_rear\"\n        - \"hokuyo\"\n      type: \"circle\"\n      visualize: true\n    FootprintApproach:\n      action_type: \"approach\"\n      enabled: true\n      footprint_topic: \"local_costmap/published_footprint\"\n      min_points: 3\n      polygon_pub_topic: \"collision_monitor/footprint_approach\"\n      polygon_subscribe_transient_local: false\n      simulation_time_step: 0.10000000000000001\n      sources_names:\n        - \"sick_front\"\n        - \"sick_rear\"\n        - \"hokuyo\"\n      time_before_collision: 2.0\n      type: \"polygon\"\n      visualize: true\n    SlowdownZone:\n      action_type: \"slowdown\"\n      enabled: true\n      min_points: 3\n      points: \"[[0.80, 0.65], [0.80, -0.65], [-0.60, -0.65], [-0.60, 0.65]]\"\n      polygon_pub_topic: \"collision_monitor/slowdown\"\n      polygon_subscribe_transient_local: false\n      slowdown_ratio: 0.5\n      sources_names:\n        - \"sick_front\"\n        - \"sick_rear\"\n        - \"hokuyo\"\n      type: \"polygon\"\n      visualize: true\n    StopZone:\n      action_type: \"stop\"\n      enabled: true\n      min_points: 3\n      points: \"[[0.41, 0.36], [0.41, -0.36], [-0.41, -0.36], [-0.41, 0.36]]\"\n      polygon_pub_topic: \"collision_monitor/stop\"\n      polygon_subscribe_transient_local: false\n      sources_names:\n        - \"sick_front\"\n        - \"sick_rear\"\n        - \"hokuyo\"\n      type: \"polygon\"\n      visualize: true\n    VelocityZone:\n      Fallback:\n        direction_end_angle: 3.1415926535897931\n        direction_start_angle: -3.1415926535897931\n        linear_max: 2.0\n        linear_min: 0.0\n        points: \"[[0.65, 0.60], [0.65, -0.60], [-0.65, -0.60], [-0.65, 0.60]]\"\n        theta_max: 2.0\n        theta_min: -2.0\n      Forward:\n        direction_end_angle: 0.39269900000000002\n        direction_start_angle: -0.39269900000000002\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.65, 0.43], [0.65, -0.43], [-0.41, -0.43], [-0.41, 0.43]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      ForwardLeft:\n        direction_end_angle: 1.1780969999999999\n        direction_start_angle: 0.39269900000000002\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.63, 0.58], [0.63, -0.36], [-0.41, -0.36], [-0.41, 0.58]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      ForwardRight:\n        direction_end_angle: -0.39269900000000002\n        direction_start_angle: -1.1780969999999999\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.63, 0.36], [0.63, -0.58], [-0.41, -0.58], [-0.41, 0.36]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      Left:\n        direction_end_angle: 1.963495\n        direction_start_angle: 1.1780969999999999\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.46, 0.60], [0.46, -0.36], [-0.46, -0.36], [-0.46, 0.60]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      Reverse:\n        direction_end_angle: -2.7488939999999999\n        direction_start_angle: 2.7488939999999999\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.41, 0.43], [0.41, -0.43], [-0.52, -0.43], [-0.52, 0.43]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      ReverseLeft:\n        direction_end_angle: 2.7488939999999999\n        direction_start_angle: 1.963495\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.41, 0.58], [0.41, -0.36], [-0.52, -0.36], [-0.52, 0.58]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      ReverseRight:\n        direction_end_angle: -1.963495\n        direction_start_angle: -2.7488939999999999\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.41, 0.36], [0.41, -0.58], [-0.52, -0.58], [-0.52, 0.36]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      Right:\n        direction_end_angle: -1.1780969999999999\n        direction_start_angle: -1.963495\n        linear_max: 1.0\n        linear_min: 0.050000000000000003\n        points: \"[[0.46, 0.36], [0.46, -0.60], [-0.46, -0.60], [-0.46, 0.36]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      Rotation:\n        direction_end_angle: 3.1415926535897931\n        direction_start_angle: -3.1415926535897931\n        linear_max: 0.050000000000000003\n        linear_min: 0.0\n        points: \"[[0.50, 0.50], [0.50, -0.50], [-0.50, -0.50], [-0.50, 0.50]]\"\n        theta_max: 1.0\n        theta_min: -1.0\n      action_type: \"stop\"\n      enabled: true\n      holonomic: true\n      min_points: 3\n      polygon_pub_topic: \"collision_monitor/velocity\"\n      polygon_subscribe_transient_local: false\n      sources_names:\n        - \"sick_front\"\n        - \"sick_rear\"\n        - \"hokuyo\"\n      type: \"velocity_polygon\"\n      velocity_polygons:\n        - \"Rotation\"\n        - \"Forward\"\n        - \"ForwardLeft\"\n        - \"Left\"\n        - \"ReverseLeft\"\n        - \"Reverse\"\n        - \"ReverseRight\"\n        - \"Right\"\n        - \"ForwardRight\"\n        - \"Fallback\"\n      visualize: true\n    autostart_node: false\n    base_frame_id: \"base_link\"\n    base_shift_correction: true\n    bond_heartbeat_period: 0.10000000000000001\n    cmd_vel_in_topic: \"cmd_vel_smoothed\"\n    cmd_vel_out_topic: \"cmd_vel\"\n    enable_stamped_cmd_vel: true\n    hokuyo:\n      enabled: false\n      max_height: 1.0\n      min_height: 0.10000000000000001\n      min_range: 0.0\n      source_timeout: 0.5\n      topic: \"/nav/hokuyo/merged/cloud_filtered\"\n      type: \"pointcloud\"\n      use_global_height: false\n    observation_sources:\n      - \"sick_front\"\n      - \"sick_rear\"\n      - \"hokuyo\"\n    odom_frame_id: \"odom\"\n    polygons:\n      - \"StopZone\"\n      - \"SlowdownZone\"\n      - \"CircleZone\"\n      - \"VelocityZone\"\n      - \"FootprintApproach\"\n    qos_overrides:\n      /clock:\n        subscription:\n          depth: 1\n          durability: \"volatile\"\n          history: \"keep_last\"\n          reliability: \"best_effort\"\n      /tf:\n        subscription:\n          depth: 100\n          durability: \"volatile\"\n          history: \"keep_last\"\n          reliability: \"reliable\"\n      /tf_static:\n        subscription:\n          depth: 100\n          history: \"keep_last\"\n          reliability: \"reliable\"\n    sick_front:\n      enabled: true\n      source_timeout: 0.29999999999999999\n      topic: \"/sick_front/scan_filtered\"\n      type: \"scan\"\n    sick_rear:\n      enabled: true\n      source_timeout: 0.29999999999999999\n      topic: \"/sick_rear/scan_filtered\"\n      type: \"scan\"\n    source_timeout: 0.29999999999999999\n    start_type_description_service: true\n    state_topic: \"collision_monitor_state\"\n    stop_pub_timeout: 2.0\n    transform_tolerance: 0.29999999999999999\n    use_realtime_priority: false\n    use_sim_time: true"
-    FootprintTopic: /collision_editor_demo/footprint
-    Grid: 0.05
-    ManualFootprint: ""
-    Name: Collision Monitor Editor
-    Node: /nav/collision_monitor
-    Opacity: 0.25
-    RotateOrigin: false
-    SelectedSection: "- /nav/collision_monitor\n- ros__parameters"
-    Session: demo-editor
-    Snap: true
-    Target: 0
-    TopicOverrides:
-      input: ""
-      output: ""
-      state: ""
+- Class: rviz_common/Displays
+  Name: Displays
+- Class: nav2_collision_monitor_editor/EditorPanel
+  Name: Collision Monitor Editor
+  Node: /collision_monitor
+  Session: collision-editor
 Visualization Manager:
-  Class: ""
+  Class: ''
   Displays:
-    - Alpha: 0.5
-      Cell Size: 0.10000000149011612
-      Class: rviz_default_plugins/Grid
-      Color: 160; 160; 164
-      Enabled: true
-      Line Style:
-        Line Width: 0.029999999329447746
-        Value: Lines
-      Name: Grid
-      Normal Cell Count: 0
-      Offset:
-        X: 0
-        Y: 0
-        Z: 0
-      Plane: XY
-      Plane Cell Count: 10
-      Reference Frame: <Fixed Frame>
-      Value: true
-    - Class: nav2_collision_monitor_editor/EditorDisplay
-      Enabled: true
-      Filled polygons: false
-      Labels: true
-      Live overlays: false
-      Name: Collision Editor
-      Session: demo-editor
-      Value: true
-    - Alpha: 1
-      Autocompute Intensity Bounds: true
-      Autocompute Value Bounds:
-        Max Value: 10
-        Min Value: -10
-        Value: true
-      Axis: Z
-      Channel Name: intensity
-      Class: rviz_default_plugins/LaserScan
-      Color: 255; 255; 255
-      Color Transformer: Intensity
-      Decay Time: 0
-      Enabled: true
-      Invert Rainbow: false
-      Max Color: 255; 255; 255
-      Max Intensity: 4096
-      Min Color: 0; 0; 0
-      Min Intensity: 0
-      Name: Demo Scan
-      Position Transformer: XYZ
-      Selectable: true
-      Size (Pixels): 3
-      Size (m): 0.029999999329447746
-      Style: Flat Squares
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        Filter size: 10
-        History Policy: Keep Last
-        Reliability Policy: Best Effort
-        Value: /collision_editor_demo/scan
-      Use Fixed Frame: true
-      Use rainbow: true
-      Value: true
-    - Class: rviz_default_plugins/MarkerArray
-      Enabled: false
-      Name: Actual monitor sensor points
-      Namespaces:
-        {}
-      Topic:
-        Depth: 5
-        Durability Policy: Volatile
-        History Policy: Keep Last
-        Reliability Policy: Best Effort
-        Value: /collision_editor_demo/collision_monitor/collision_points_marker
-      Value: false
+  - Alpha: 0.5
+    Cell Size: 0.10000000149011612
+    Class: rviz_default_plugins/Grid
+    Color: 160; 160; 164
+    Enabled: true
+    Line Style:
+      Line Width: 0.029999999329447746
+      Value: Lines
+    Name: Grid
+    Normal Cell Count: 0
+    Offset:
+      X: 0
+      Y: 0
+      Z: 0
+    Plane: XY
+    Plane Cell Count: 10
+    Reference Frame: <Fixed Frame>
+    Value: true
+  - Class: nav2_collision_monitor_editor/EditorDisplay
+    Enabled: true
+    Filled polygons: false
+    Labels: true
+    Live overlays: false
+    Name: Collision Editor
+    Session: collision-editor
+    Value: true
   Enabled: true
   Global Options:
     Background Color: 38; 38; 38
-    Fixed Frame: base_link
+    Fixed Frame: base_footprint
     Frame Rate: 30
   Name: root
   Tools:
-    - Class: rviz_default_plugins/Interact
-      Hide Inactive Objects: true
-    - Class: rviz_default_plugins/MoveCamera
-    - Class: nav2_collision_monitor_editor/EditorTool
-      Session: demo-editor
+  - Class: rviz_default_plugins/Interact
+    Hide Inactive Objects: true
+  - Class: rviz_default_plugins/MoveCamera
+  - Class: nav2_collision_monitor_editor/EditorTool
+    Session: collision-editor
   Transformation:
     Current:
       Class: rviz_default_plugins/TF
   Value: true
   Views:
     Current:
-      Angle: -0.019999999552965164
+      Angle: 0
       Class: rviz_default_plugins/TopDownOrtho
       Enable Stereo Rendering:
         Stereo Eye Separation: 0.05999999865889549
@@ -129,21 +62,14 @@ Visualization Manager:
       Invert Z Axis: false
       Name: Current View
       Near Clip Distance: 0.009999999776482582
-      Scale: 327.1175231933594
+      Scale: 300
       Target Frame: <Fixed Frame>
       Value: TopDownOrtho (rviz_default_plugins)
-      X: 0.7666855454444885
-      Y: -0.034385502338409424
-    Saved: ~
+      X: 0
+      Y: 0
+    Saved: null
 Window Geometry:
-  Collision Monitor Editor:
-    collapsed: false
-  Displays:
-    collapsed: false
-  Height: 2724
-  Hide Left Dock: false
-  Hide Right Dock: false
-  QMainWindow State: 000000ff00000000fd0000000100000000000003f5000009f9fc0200000002fb000000100044006900730070006c00610079007301000000720000033d000000ff01000007fb000000300043006f006c006c006900730069006f006e0020004d006f006e00690074006f007200200045006400690074006f007201000003b0000006bb00000180010000070000168a000009f900000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
-  Width: 6784
-  X: 3408
-  Y: 64
+  X: 0
+  Y: 0
+  Width: 1400
+  Height: 900

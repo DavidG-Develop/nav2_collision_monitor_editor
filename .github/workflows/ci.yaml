@@ -36,9 +36,9 @@ jobs:
         id: dependencies
         run: |
           source /opt/ros/${{ inputs.distro }}/setup.bash
-          if ! apt-cache show ros-${{ inputs.distro }}-nav2-collision-monitor > /dev/null 2>&1; then
+          if ! apt-cache show ros-${{ inputs.distro }}-nav2-msgs > /dev/null 2>&1; then
             mkdir -p ws/src/upstream_navigation2
-            curl --fail --location --retry 3 https://github.com/ros-navigation/navigation2/archive/refs/heads/${{ inputs.nav2_branch }}.tar.gz | tar xz --strip-components=1 -C ws/src/upstream_navigation2
+            curl --fail --location --retry 3 https://github.com/ros-navigation/navigation2/archive/refs/heads/${{ inputs.nav2_branch }}.tar.gz | tar xz --strip-components=1 -C ws/src/upstream_navigation2 --wildcards '*/nav2_common/*' '*/nav2_msgs/*'
             echo "Building upstream Nav2 dependencies from source: ${{ inputs.nav2_branch }}"
           fi
           rosdep install --from-paths ws/src --ignore-src --rosdistro ${{ inputs.distro }} -r -y
@@ -77,21 +77,8 @@ jobs:
           source /opt/ros/${{ inputs.distro }}/setup.bash
           source install/setup.bash
           timeout --signal=TERM --kill-after=10s 90s xvfb-run -a python3 src/nav2_collision_monitor_editor/test/rviz_smoke.py
-      - name: Actual monitor and RViz demo smoke test
-        id: demo_smoke
-        timeout-minutes: 2
-        working-directory: ws
-        env:
-          LIBGL_ALWAYS_SOFTWARE: '1'
-          ROS_DOMAIN_ID: '193'
-          PYTHONUNBUFFERED: '1'
-          EDITOR_ARTIFACT_DIR: log/smoke
-        run: |
-          source /opt/ros/${{ inputs.distro }}/setup.bash
-          source install/setup.bash
-          timeout --signal=TERM --kill-after=10s 90s xvfb-run -a python3 src/nav2_collision_monitor_editor/test/demo_smoke.py
       - name: Capture RViz backtrace after smoke failure
-        if: ${{ failure() && (steps.rviz_smoke.outcome == 'failure' || steps.demo_smoke.outcome == 'failure') }}
+        if: ${{ failure() && steps.rviz_smoke.outcome == 'failure' }}
         timeout-minutes: 3
         working-directory: ws
         env:
@@ -104,12 +91,7 @@ jobs:
           apt-get install -y gdb
           source /opt/ros/${{ inputs.distro }}/setup.bash
           source install/setup.bash
-          if [ "${{ steps.rviz_smoke.outcome }}" = "failure" ]; then
-            editor_smoke_script=rviz_smoke.py
-          else
-            editor_smoke_script=demo_smoke.py
-          fi
-          timeout --signal=TERM --kill-after=10s 90s xvfb-run -a python3 "src/nav2_collision_monitor_editor/test/$editor_smoke_script"
+          timeout --signal=TERM --kill-after=10s 90s xvfb-run -a python3 src/nav2_collision_monitor_editor/test/rviz_smoke.py
       - name: Upload logs (dependency/image errors are infrastructure failures)
         if: always()
         uses: actions/upload-artifact@v4
