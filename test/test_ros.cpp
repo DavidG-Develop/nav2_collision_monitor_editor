@@ -156,6 +156,40 @@ TEST_F(RosTest, MissingServicesAndRepeatedShutdown) {
     EXPECT_FALSE(interface.snapshot().connected);
   }
 }
+TEST_F(RosTest, NodeContextShutsDownBeforeInterfaceDestruction)
+{
+  auto context = std::make_shared<rclcpp::Context>();
+  context->init(0, nullptr);
+  auto rviz = std::make_shared<rclcpp::Node>("context_shutdown_reader",
+      rclcpp::NodeOptions().context(context));
+  const auto callbacks_before = context->get_pre_shutdown_callbacks().size();
+  auto interface = std::make_unique<cm::RosInterface>(rviz);
+  ASSERT_TRUE(until([&]() {return !interface->snapshot().topics.empty();}));
+  EXPECT_EQ(context->get_pre_shutdown_callbacks().size(), callbacks_before + 1);
+  EXPECT_TRUE(context->shutdown("RViz shuts ROS down before deleting panels"));
+  const auto status = interface->snapshot().status;
+  interface->refresh();
+  interface->readConfiguration();
+  std::this_thread::sleep_for(std::chrono::milliseconds(400));
+  EXPECT_EQ(interface->snapshot().status, status);
+  interface.reset();
+  EXPECT_EQ(context->get_pre_shutdown_callbacks().size(), callbacks_before);
+  EXPECT_TRUE(rclcpp::ok());
+}
+TEST_F(RosTest, InterfaceDestructionSynchronizesWithContextShutdown)
+{
+  for (int i = 0; i < 8; ++i) {
+    auto context = std::make_shared<rclcpp::Context>();
+    context->init(0, nullptr);
+    auto rviz = std::make_shared<rclcpp::Node>("concurrent_shutdown_reader",
+        rclcpp::NodeOptions().context(context));
+    auto interface = std::make_unique<cm::RosInterface>(rviz);
+    std::thread shutdown([&]() {context->shutdown("Concurrent panel destruction");});
+    interface.reset();
+    shutdown.join();
+    EXPECT_TRUE(context->get_pre_shutdown_callbacks().empty());
+  }
+}
 TEST_F(RosTest, RealNodeDisappearanceAndRestart) {
   auto rviz = std::make_shared<rclcpp::Node>("restart_reader");
   cm::RosInterface interface(rviz);

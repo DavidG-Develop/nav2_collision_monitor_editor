@@ -5,7 +5,7 @@ import subprocess
 import tempfile
 import time
 
-from ament_index_python.packages import get_package_share_directory
+from ament_index_python.packages import get_package_prefix, get_package_share_directory
 from geometry_msgs.msg import PolygonStamped, TwistStamped
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.msg import CollisionMonitorState
@@ -74,7 +74,8 @@ def main():
             config = os.path.join(get_package_share_directory(
                 'nav2_collision_monitor_editor'), 'config', 'collision_monitor_demo.rviz')
             before = counts.copy()
-            rviz = subprocess.Popen(['ros2', 'run', 'rviz2', 'rviz2', '-d', config],
+            executable = os.path.join(get_package_prefix('rviz2'), 'lib', 'rviz2', 'rviz2')
+            rviz = subprocess.Popen([executable, '-d', config],
                                     stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
             started = time.monotonic()
             while time.monotonic() - started < 12:
@@ -85,22 +86,29 @@ def main():
                 raise RuntimeError(f'Demo streams stopped with RViz running: {counts}')
             print('Demo streams continued while real RViz was running.')
         finally:
+            shutdown_failures = []
             for process in (rviz, child):
-                if process is None or process.poll() is not None:
+                if process is None:
                     continue
-                os.killpg(process.pid, signal.SIGINT)
-                try:
-                    process.wait(timeout=10)
-                except subprocess.TimeoutExpired:
-                    os.killpg(process.pid, signal.SIGKILL)
-                    process.wait(timeout=5)
+                if process.poll() is None:
+                    process.send_signal(signal.SIGINT)
+                    try:
+                        process.wait(timeout=10)
+                    except subprocess.TimeoutExpired:
+                        os.killpg(process.pid, signal.SIGKILL)
+                        process.wait(timeout=5)
+                if process.returncode not in (0, -signal.SIGINT, 128 + signal.SIGINT):
+                    shutdown_failures.append(process.returncode)
             log.seek(0)
             output = log.read()
             print(output)
             node.destroy_node()
             rclpy.shutdown()
+            if shutdown_failures:
+                raise RuntimeError(f'Demo processes failed during shutdown: {shutdown_failures}')
         bad = ('PluginlibFactory: The plugin', 'Failed to load library',
-               'Segmentation fault', 'terminate called', 'Failed to bring up all requested nodes',
+               'Segmentation fault', 'terminate called', 'context is invalid',
+               'Failed to bring up all requested nodes',
                'Message Filter dropping message', 'requesting incompatible QoS')
         if any(value in output for value in bad):
             raise RuntimeError('Demo reported lifecycle, visualization or QoS errors')

@@ -32,6 +32,12 @@ using List = rcl_interfaces::srv::ListParameters;
 using Get = rcl_interfaces::srv::GetParameters;
 using State = lifecycle_msgs::srv::GetState;
 using Types = rcl_interfaces::srv::GetParameterTypes;
+rclcpp::ExecutorOptions executorOptions(const rclcpp::Node::SharedPtr & node)
+{
+  rclcpp::ExecutorOptions options;
+  options.context = node->get_node_base_interface()->get_context();
+  return options;
+}
 double age(Clock::time_point time)
 {
   return time == Clock::time_point{} ? -1 :
@@ -91,6 +97,8 @@ struct RosInterface::Impl
   rclcpp::executors::SingleThreadedExecutor executor;
   rclcpp::TimerBase::SharedPtr timer;
   std::thread thread;
+  std::once_flag stop_flag;
+  std::optional<rclcpp::PreShutdownCallbackHandle> pre_shutdown;
   mutable std::mutex mutex;
   LiveSnapshot live;
   std::string desired_node, desired_footprint;
@@ -129,7 +137,7 @@ struct RosInterface::Impl
   std::map<bool, rclcpp::SubscriptionBase::SharedPtr> velocity_subscriptions;
 
   Impl(rclcpp::Node::SharedPtr n, bool diagnostics)
-  : node(std::move(n)), executor(rclcpp::ExecutorOptions()), source_diagnostics(diagnostics)
+  : node(std::move(n)), executor(executorOptions(node)), source_diagnostics(diagnostics)
   {
     group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
     executor.add_callback_group(group, node->get_node_base_interface());
@@ -142,14 +150,25 @@ struct RosInterface::Impl
             live.status = e.what();
           }
     });
+    const auto context = node->get_node_base_interface()->get_context();
+    pre_shutdown = context->add_pre_shutdown_callback([this]() {stop();});
+    if (!context->is_valid()) {stop();}
+  }
+  void stop()
+  {
+    std::call_once(stop_flag, [this]() {
+        timer->cancel();
+        executor.cancel();
+        if (thread.joinable()) {thread.join();}
+    });
   }
   ~Impl()
   {
-    timer->cancel();
-    executor.cancel();
-    if (thread.joinable()) {
-      thread.join();
+    // Removal synchronizes with an in-flight pre-shutdown callback before members die.
+    if (pre_shutdown) {
+      node->get_node_base_interface()->get_context()->remove_pre_shutdown_callback(*pre_shutdown);
     }
+    stop();
     for (auto & p : pending) {
       p.cancel();
     }
@@ -622,6 +641,7 @@ struct RosInterface::Impl
   }
   void tick()
   {
+    if (!node->get_node_base_interface()->get_context()->is_valid()) {return;}
     try {
       std::string target, footprint_request;
       bool refresh_request, read_request, monitoring_request;
