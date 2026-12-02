@@ -1,21 +1,26 @@
 """Exercise the isolated demo with the actual Nav2 Collision Monitor and RViz."""
+import faulthandler
 import os
+from pathlib import Path
 import signal
 import subprocess
 import tempfile
 import time
 
-from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from ament_index_python.packages import get_package_share_directory
 from geometry_msgs.msg import PolygonStamped, TwistStamped
 from lifecycle_msgs.srv import GetState
 from nav2_msgs.msg import CollisionMonitorState
 import rclpy
 from rclpy.qos import qos_profile_sensor_data
+from rviz_process import interrupt_rviz, start_rviz
 from sensor_msgs.msg import LaserScan
 
 
 def main():
     """Verify demo messages, monitor lifecycle and process shutdown."""
+    faulthandler.dump_traceback_later(75)
+    print('Demo smoke: initializing ROS observer', flush=True)
     rclpy.init()
     node = rclpy.create_node('collision_editor_demo_test')
     counts = {'scan': 0, 'footprint': 0, 'output': 0, 'state': 0}
@@ -43,6 +48,7 @@ def main():
     request_started = 0.0
     rviz = None
     with tempfile.TemporaryFile(mode='w+') as log:
+        print('Demo smoke: starting monitor launch', flush=True)
         child = subprocess.Popen([
             'ros2', 'launch', 'nav2_collision_monitor_editor', 'demo.launch.py',
             'run_monitor:=true', 'publish_demo_velocity:=true', 'start_rviz:=false'],
@@ -74,9 +80,8 @@ def main():
             config = os.path.join(get_package_share_directory(
                 'nav2_collision_monitor_editor'), 'config', 'collision_monitor_demo.rviz')
             before = counts.copy()
-            executable = os.path.join(get_package_prefix('rviz2'), 'lib', 'rviz2', 'rviz2')
-            rviz = subprocess.Popen([executable, '-d', config],
-                                    stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+            print('Demo smoke: starting RViz', flush=True)
+            rviz = start_rviz(config, log)
             started = time.monotonic()
             while time.monotonic() - started < 12:
                 rclpy.spin_once(node, timeout_sec=0.1)
@@ -87,23 +92,37 @@ def main():
             print('Demo streams continued while real RViz was running.')
         finally:
             shutdown_failures = []
-            for process in (rviz, child):
+            for role, process in (('rviz', rviz), ('launch', child)):
                 if process is None:
                     continue
                 if process.poll() is None:
-                    process.send_signal(signal.SIGINT)
+                    print(f'Demo smoke: stopping {role} (pid {process.pid})', flush=True)
+                    if role == 'rviz':
+                        interrupt_rviz(process)
+                    else:
+                        process.send_signal(signal.SIGINT)
                     try:
                         process.wait(timeout=10)
                     except subprocess.TimeoutExpired:
                         os.killpg(process.pid, signal.SIGKILL)
                         process.wait(timeout=5)
+                print(f'Demo smoke: {role} exited with {process.returncode}', flush=True)
                 if process.returncode not in (0, -signal.SIGINT, 128 + signal.SIGINT):
-                    shutdown_failures.append(process.returncode)
+                    shutdown_failures.append(f'{role}: {process.returncode}')
             log.seek(0)
             output = log.read()
             print(output)
+            artifacts = os.environ.get('EDITOR_ARTIFACT_DIR')
+            if artifacts:
+                Path(artifacts).mkdir(parents=True, exist_ok=True)
+                suffix = '-gdb' if os.environ.get('EDITOR_GDB') == '1' else ''
+                (Path(artifacts) / f'demo{suffix}.log').write_text(output)
+            print('Demo smoke: destroying observer', flush=True)
             node.destroy_node()
+            print('Demo smoke: shutting down observer context', flush=True)
             rclpy.shutdown()
+            print('Demo smoke: observer shutdown complete', flush=True)
+            faulthandler.cancel_dump_traceback_later()
             if shutdown_failures:
                 raise RuntimeError(f'Demo processes failed during shutdown: {shutdown_failures}')
         bad = ('PluginlibFactory: The plugin', 'Failed to load library',

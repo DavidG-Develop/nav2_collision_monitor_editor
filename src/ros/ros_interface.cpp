@@ -97,6 +97,7 @@ struct RosInterface::Impl
   rclcpp::executors::SingleThreadedExecutor executor;
   rclcpp::TimerBase::SharedPtr timer;
   std::thread thread;
+  std::atomic<bool> stopping{false};
   std::once_flag stop_flag;
   std::optional<rclcpp::PreShutdownCallbackHandle> pre_shutdown;
   mutable std::mutex mutex;
@@ -144,7 +145,13 @@ struct RosInterface::Impl
     timer = node->create_wall_timer(std::chrono::milliseconds(200), [this]() {tick();}, group);
     thread = std::thread([this]() {
           try {
-            executor.spin();
+            // cancel() can run before spin starts and its wakeup can be lost.
+            // Bound each wait and keep a separate stop flag for that startup race.
+            while (!stopping.load() &&
+            node->get_node_base_interface()->get_context()->is_valid())
+            {
+              executor.spin_once(std::chrono::milliseconds(50));
+            }
           } catch (const std::exception & e) {
             std::lock_guard<std::mutex> lock(mutex);
             live.status = e.what();
@@ -157,6 +164,7 @@ struct RosInterface::Impl
   void stop()
   {
     std::call_once(stop_flag, [this]() {
+        stopping.store(true);
         timer->cancel();
         executor.cancel();
         if (thread.joinable()) {thread.join();}

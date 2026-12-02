@@ -156,6 +156,16 @@ TEST_F(RosTest, MissingServicesAndRepeatedShutdown) {
     EXPECT_FALSE(interface.snapshot().connected);
   }
 }
+TEST_F(RosTest, ImmediateDestructionDoesNotDependOnExecutorStartup)
+{
+  auto rviz = std::make_shared<rclcpp::Node>("immediate_shutdown_reader");
+  for (int i = 0; i < 32; ++i) {
+    auto interface = std::make_unique<cm::RosInterface>(rviz);
+    interface->refresh();
+    interface.reset();
+  }
+  EXPECT_TRUE(rclcpp::ok());
+}
 TEST_F(RosTest, NodeContextShutsDownBeforeInterfaceDestruction)
 {
   auto context = std::make_shared<rclcpp::Context>();

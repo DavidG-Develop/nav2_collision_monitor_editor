@@ -1,21 +1,23 @@
 """Initialize the real RViz plugins under a bounded, headless process."""
+import faulthandler
 import os
+from pathlib import Path
 import signal
 import subprocess
 import tempfile
 
-from ament_index_python.packages import get_package_prefix, get_package_share_directory
+from ament_index_python.packages import get_package_share_directory
+from rviz_process import interrupt_rviz, start_rviz
 
 
 def main():
     """Fail on early process exit or RViz plugin initialization errors."""
+    faulthandler.dump_traceback_later(45)
+    print('RViz smoke: starting RViz', flush=True)
     share = get_package_share_directory('nav2_collision_monitor_editor')
     config = os.path.join(share, 'config', 'collision_monitor_editor.rviz')
     with tempfile.TemporaryFile(mode='w+') as log:
-        executable = os.path.join(get_package_prefix('rviz2'), 'lib', 'rviz2', 'rviz2')
-        child = subprocess.Popen(
-            [executable, '-d', config],
-            stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+        child = start_rviz(config, log)
         try:
             try:
                 code = child.wait(timeout=12)
@@ -30,15 +32,23 @@ def main():
                 app.processEvents()
                 if not app.primaryScreen().grabWindow(0).save(screenshot):
                     raise RuntimeError('Failed to save real desktop screenshot')
-            child.send_signal(signal.SIGINT)
+            print(f'RViz smoke: stopping RViz (pid {child.pid})', flush=True)
+            interrupt_rviz(child)
             try:
                 child.wait(timeout=8)
             except subprocess.TimeoutExpired:
                 os.killpg(child.pid, signal.SIGKILL)
                 child.wait(timeout=5)
+            print(f'RViz smoke: exited with {child.returncode}', flush=True)
+            faulthandler.cancel_dump_traceback_later()
             log.seek(0)
             output = log.read()
             print(output)
+            artifacts = os.environ.get('EDITOR_ARTIFACT_DIR')
+            if artifacts:
+                Path(artifacts).mkdir(parents=True, exist_ok=True)
+                suffix = '-gdb' if os.environ.get('EDITOR_GDB') == '1' else ''
+                (Path(artifacts) / f'rviz{suffix}.log').write_text(output)
         if child.returncode not in (0, -signal.SIGINT, 128 + signal.SIGINT):
             raise RuntimeError(f'RViz failed during shutdown: {child.returncode}')
         bad = ['could not be loaded', 'Failed to load library',
