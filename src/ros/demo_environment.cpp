@@ -15,7 +15,7 @@ DemoEnvironment::DemoEnvironment(const rclcpp::NodeOptions & options)
   publish_velocity_ = declare_parameter("publish_demo_velocity", false);
   // Deliberately isolated demo names; launch files never remap them to robot command topics.
   scan_ = create_publisher<sensor_msgs::msg::LaserScan>("/collision_editor_demo/scan",
-                                                        rclcpp::SensorDataQoS());
+                                                        rclcpp::QoS(5).reliable());
   footprint_ =
     create_publisher<geometry_msgs::msg::PolygonStamped>("/collision_editor_demo/footprint", 1);
   if (publish_velocity_) {
