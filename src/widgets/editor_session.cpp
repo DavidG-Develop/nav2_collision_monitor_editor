@@ -8,6 +8,7 @@
 #include "nav2_collision_monitor_editor/compatibility.hpp"
 #include "nav2_collision_monitor_editor/polygon_geometry.hpp"
 #include "rviz_common/display_context.hpp"
+#include "rviz_common/frame_manager_iface.hpp"
 
 
 namespace nav2_collision_monitor_editor
@@ -35,6 +36,46 @@ private:
   Configuration before_, after_;
 };
 }  // namespace
+std::string EditorSession::localFootprintTopic() const
+{
+  // Match the selected monitor's namespace; never choose another robot's costmap.
+  const auto topic = RosInterface::resolveTopic(live.node, "local_costmap/published_footprint");
+  const auto found = live.topics.find(topic);
+  return found != live.topics.end() &&
+         std::find(found->second.begin(), found->second.end(),
+      "geometry_msgs/msg/PolygonStamped") !=
+         found->second.end() ? topic : "";
+}
+std::optional<LivePolygon> EditorSession::robotFootprint() const
+{
+  if (!manual_footprint.empty()) {
+    return LivePolygon{manual_footprint, footprint_frame.empty() ? baseFrame() : footprint_frame,
+      rclcpp::Time(0, 0, RCL_ROS_TIME)};
+  }
+  return live.footprint;
+}
+Polygon EditorSession::inBaseFrame(const LivePolygon & footprint) const
+{
+  if (footprint.frame == baseFrame()) {return footprint.points;}
+  auto *context = qobject_cast<rviz_common::DisplayContext *>(parent());
+  Ogre::Vector3 base, source;
+  Ogre::Quaternion base_rotation, source_rotation;
+  if (!context || !context->getFrameManager()->getTransform(baseFrame(),
+        footprint.stamp, base, base_rotation) ||
+    !context->getFrameManager()->getTransform(footprint.frame, footprint.stamp,
+        source, source_rotation))
+  {
+    throw std::runtime_error("Missing TF from " + footprint.frame + " to " +
+          baseFrame());
+  }
+  Polygon points;
+  for (const auto & point : footprint.points) {
+    const auto p = base_rotation.Inverse() *
+      (source + source_rotation * Ogre::Vector3(point.x, point.y, point.z) - base);
+    points.push_back({p.x, p.y, p.z});
+  }
+  return points;
+}
 EditorSession::EditorSession(QObject *parent, const QString & name)
 : QObject(parent), id(name), history(this)
 {
@@ -168,7 +209,6 @@ void EditorSession::loadNodeConfiguration(const Configuration & config, const st
   notify();
 }
 void EditorSession::rememberExportBaseline() {export_baseline_ = draft;}
-void EditorSession::setExportBaseline(const Configuration & config) {export_baseline_ = config;}
 const Configuration & EditorSession::exportBaseline() const {return export_baseline_;}
 void EditorSession::clearNodeOrigin()
 {
@@ -228,6 +268,17 @@ std::map<std::string, std::string> EditorSession::approachFootprintTopics() cons
   }
   return topics;
 }
+bool EditorSession::usesOfflineApproachFootprint(const std::string & name) const
+{
+  return usesApproachFootprint(name) && !live.connected && !manual_footprint.empty() &&
+         !approach_geometry.count(name) && !live.approach_footprints.count(name);
+}
+Polygon EditorSession::approachFootprintGeometry(const std::string & name) const
+{
+  const auto found = approach_geometry.find(name);
+  if (found != approach_geometry.end()) {return found->second;}
+  return usesOfflineApproachFootprint(name) ? inBaseFrame(*robotFootprint()) : Polygon{};
+}
 std::vector<Polygon> EditorSession::approachPreview(const std::string & name) const
 {
   if (!show_approach_preview) {
@@ -248,10 +299,7 @@ std::vector<Polygon> EditorSession::approachPreview(const std::string & name) co
   if (name == zone && preview_geometry) {
     footprint = *preview_geometry;
   } else if (usesApproachFootprint(name)) {
-    const auto found = approach_geometry.find(name);
-    if (found != approach_geometry.end()) {
-      footprint = found->second;
-    }
+    footprint = approachFootprintGeometry(name);
   } else if (stringValue(node, "type") == "circle") {
     const double radius = numberValue(node, "radius");
     if (radius > 0 && std::isfinite(radius)) {
@@ -295,8 +343,11 @@ Polygon EditorSession::geometry() const
   }
   auto node = selectedGeometryNode();
   if (usesApproachFootprint(zone)) {
-    const auto found = approach_geometry.find(zone);
-    return found == approach_geometry.end() ? Polygon{} : found->second;
+    try {
+      return approachFootprintGeometry(zone);
+    } catch (const std::exception &) {
+      return {};  // Missing TF is reported by the display and geometry view.
+    }
   }
   if (stringValue(node, "type") == "circle") {
     double radius = numberValue(node, "radius");

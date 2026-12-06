@@ -329,20 +329,20 @@ void FootprintPreview::paintEvent(QPaintEvent *event)
   QPainter painter(this);
   painter.setRenderHint(QPainter::Antialiasing);
   painter.fillRect(rect(), palette().base());
-  Polygon points;
-  std::string frame = session_->baseFrame();
-  if (session_->usesApproachFootprint(session_->zone)) {
-    points = session_->geometry();
-  } else if (!session_->manual_footprint.empty()) {
-    points = session_->manual_footprint;
-  } else if (session_->live.footprint) {
-    points = session_->live.footprint->points;
-    frame = session_->live.footprint->frame;
-  }
+  if (!session_) {return;}
+  const auto footprint = session_->robotFootprint();
   painter.setPen(palette().text().color());
-  if (points.empty()) {
+  if (!footprint || footprint->points.empty()) {
     painter.drawText(rect().adjusted(12, 12, -12, -12), Qt::AlignCenter | Qt::TextWordWrap,
-      "No footprint received. Select a topic and click Overlay, or enter manual geometry.");
+      "Select a footprint topic, load costmap YAML, or enter a polygon / radius.");
+    return;
+  }
+  Polygon points;
+  try {
+    points = session_->inBaseFrame(*footprint);
+  } catch (const std::exception & e) {
+    painter.drawText(rect().adjusted(12, 12, -12, -12), Qt::AlignCenter | Qt::TextWordWrap,
+      QString::fromUtf8(e.what()));
     return;
   }
   double min_x = points.front().x, max_x = min_x;
@@ -370,7 +370,7 @@ void FootprintPreview::paintEvent(QPaintEvent *event)
   painter.drawLine(origin + QPointF(-6, 0), origin + QPointF(6, 0));
   painter.drawLine(origin + QPointF(0, -6), origin + QPointF(0, 6));
   painter.setPen(palette().text().color());
-  painter.drawText(8, height() - 8, "Footprint · " + QString::fromStdString(frame));
+  painter.drawText(8, height() - 8, "Footprint · " + QString::fromStdString(session_->baseFrame()));
 }
 GeometryWidget::GeometryWidget(EditorSession *session, QWidget *parent)
 : QWidget(parent), session_(session)
@@ -546,10 +546,20 @@ void GeometryWidget::refresh()
   }
   const bool dynamic = session_->usesApproachFootprint(session_->zone);
   if (dynamic) {
-    const auto detail = session_->approach_status.find(session_->zone);
-    error_->setText(detail == session_->approach_status.end() ?
-      "Waiting for configured approach footprint topic. Coordinates are read-only." :
-      QString::fromStdString(detail->second));
+    if (session_->usesOfflineApproachFootprint(session_->zone)) {
+      try {
+        session_->approachFootprintGeometry(session_->zone);
+        error_->setText("Offline preview from robot footprint. Coordinates are read-only; "
+          "the configured footprint topic is unchanged.");
+      } catch (const std::exception & e) {
+        error_->setText(QString::fromUtf8(e.what()));
+      }
+    } else {
+      const auto detail = session_->approach_status.find(session_->zone);
+      error_->setText(detail == session_->approach_status.end() ?
+        "Waiting for configured approach footprint topic. Coordinates are read-only." :
+        QString::fromStdString(detail->second));
+    }
   } else {
     error_->setText(errors.join("; "));
   }

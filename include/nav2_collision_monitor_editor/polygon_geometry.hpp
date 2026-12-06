@@ -19,6 +19,7 @@ Polygon transform(
   Point pivot = {});
 Polygon mirror(const Polygon & polygon, bool across_x);
 Polygon regularPolygon(std::size_t vertices, double radius);
+Polygon readFootprint(const YAML::Node & value);
 Polygon boundingRectangle(const Polygon & polygon);
 Polygon convexHull(const Polygon & polygon);
 std::vector<Polygon> offsetPolygon(const Polygon & polygon, double margin);

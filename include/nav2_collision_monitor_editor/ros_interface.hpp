@@ -1,6 +1,5 @@
 #ifndef NAV2_COLLISION_MONITOR_EDITOR__ROS_INTERFACE_HPP_
 #define NAV2_COLLISION_MONITOR_EDITOR__ROS_INTERFACE_HPP_
-#include <chrono>
 #include <map>
 #include <memory>
 #include <optional>
@@ -19,26 +18,11 @@ struct LivePolygon
   Polygon points;
   std::string frame;
   rclcpp::Time stamp{0, 0, RCL_ROS_TIME};
-  std::chrono::steady_clock::time_point received;
-};
-struct SourceStatus
-{
-  std::string topic, type, frame, qos;
-  std::size_t publishers{0};
-  std::size_t messages{0};
-  double hz{0};
-  double age{-1};
-  double stamp_age{-1};
-  bool tf_available{false};
-  bool timed_out{false};
-  bool timeout_known{false}, stamp_valid{false};
-  std::string timing_status;
 };
 struct LiveSnapshot
 {
   std::vector<std::string> candidates;
   std::map<std::string, std::vector<std::string>> topics;
-  std::map<std::string, SourceStatus> sources;
   std::map<std::string, LivePolygon> polygons;
   std::map<std::string, LivePolygon> approach_footprints;
   std::optional<LivePolygon> footprint;
@@ -47,7 +31,7 @@ struct LiveSnapshot
   std::string node, status{"Offline"}, lifecycle{"Unavailable"};
   std::string action{"Unavailable"}, triggered_polygon;
   std::string input_type, output_type;
-  std::string input_topic, output_topic, state_topic, clock_status;
+  std::string input_topic, output_topic, state_topic;
   std::size_t input_publishers{0}, output_publishers{0}, state_publishers{0};
   bool output_mixed_types{false};
   YAML::Node parameters;
@@ -62,7 +46,7 @@ std::vector<ValidationResult> validateConnected(
 class RosInterface
 {
 public:
-  explicit RosInterface(rclcpp::Node::SharedPtr node, bool source_diagnostics = true);
+  explicit RosInterface(rclcpp::Node::SharedPtr node);
   ~RosInterface();
   RosInterface(const RosInterface &) = delete;
   RosInterface & operator=(const RosInterface &) = delete;

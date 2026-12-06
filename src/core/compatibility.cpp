@@ -27,8 +27,7 @@ YAML::Node required()
 }  // namespace
 Capabilities capabilities(Distribution target)
 {
-  return {target == Distribution::Jazzy, target != Distribution::Jazzy,
-    target != Distribution::Jazzy, 4};
+  return {target == Distribution::Jazzy, 4};
 }
 std::string distributionName(Distribution target)
 {

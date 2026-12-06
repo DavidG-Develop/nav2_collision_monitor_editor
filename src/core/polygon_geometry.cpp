@@ -172,6 +172,26 @@ Polygon regularPolygon(std::size_t vertices, double radius)
   }
   return result;
 }
+Polygon readFootprint(const YAML::Node & value)
+{
+  YAML::Node shape = value;
+  if (value.IsMap()) {
+    shape.reset(parameter(value, "footprint"));
+    if (shape.IsScalar()) {shape.reset(YAML::Load(shape.as<std::string>()));}
+    if (!shape || shape.IsNull() ||
+      (shape.IsSequence() && shape.size() == 0))
+    {
+      shape.reset(parameter(value, "robot_radius"));
+    }
+  }
+  if (shape.IsScalar()) {shape.reset(YAML::Load(shape.as<std::string>()));}
+  if (!shape) {throw std::runtime_error("No footprint or robot_radius configured");}
+  auto points = shape.IsScalar() ? regularPolygon(64, shape.as<double>()) : readPoints(shape);
+  if (points.size() > 4096) {throw std::runtime_error("Footprint exceeds 4096 vertices");}
+  const auto errors = geometryErrors(points);
+  if (!errors.empty()) {throw std::runtime_error(errors.front());}
+  return points;
+}
 Polygon boundingRectangle(const Polygon & polygon)
 {
   if (polygon.empty()) {

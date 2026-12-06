@@ -27,8 +27,6 @@ struct Field
 struct Capabilities
 {
   bool retain_unmatched;
-  bool consecutive_triggers;
-  bool source_exclusions;
   std::size_t minimum_static_vertices;
 };
 Capabilities capabilities(Distribution target);

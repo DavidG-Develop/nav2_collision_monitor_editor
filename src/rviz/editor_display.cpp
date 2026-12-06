@@ -87,7 +87,7 @@ EditorDisplay::EditorDisplay()
   impl_->show_fills = new rviz_common::properties::BoolProperty(
     "Filled polygons", false, "Optional polygon triangulation and transparent fills.", this);
   impl_->show_live = new rviz_common::properties::BoolProperty(
-    "Live overlays", false, "Overlay live published zones and robot footprint.", this);
+    "Live overlays", false, "Overlay live published zones.", this);
   connect(&impl_->timer, &QTimer::timeout, this, [this]() {render();});
   impl_->interaction_timer.setSingleShot(true);
   impl_->interaction_timer.setInterval(16);
@@ -280,11 +280,18 @@ void EditorDisplay::render()
       Polygon points;
       const auto type = stringValue(zone, "type");
       const bool approach = session->usesApproachFootprint(name);
+      const bool offline_footprint = session->usesOfflineApproachFootprint(name);
       if (approach) {
-        const auto found = session->approach_geometry.find(name);
-        if (found != session->approach_geometry.end()) {
-          points = found->second;
-        } else {
+        try {
+          points = session->approachFootprintGeometry(name);
+        } catch (const std::exception & e) {
+          setStatus(Status::Warn, "Footprint: " + QString::fromStdString(name), e.what());
+          continue;
+        }
+        if (offline_footprint) {
+          setStatus(Status::Ok, "Footprint: " + QString::fromStdString(name),
+            "Offline preview using the robot footprint; no footprint topic message received.");
+        } else if (points.empty()) {
           const auto detail = session->approach_status.find(name);
           setStatus(Status::Warn, "Footprint: " + QString::fromStdString(name),
             detail == session->approach_status.end() ? "Waiting for approach footprint" :
@@ -313,7 +320,8 @@ void EditorDisplay::render()
       }
       draw(points, session->baseFrame(), color,
           impl_->geometry_origins[name] + " " + name +
-        (approach ? " [footprint topic]" : type == "velocity_polygon" ? " [velocity preview]" : ""),
+        (offline_footprint ? " [offline footprint preview]" : approach ? " [footprint topic]" :
+        type == "velocity_polygon" ? " [velocity preview]" : ""),
           true, session->zone == name && !approach);
       if (session->zone == name && type == "velocity_polygon" && !session->subpolygon.empty()) {
         draw(session->geometry(), session->baseFrame(), QColor(240, 240, 240),
@@ -326,6 +334,7 @@ void EditorDisplay::render()
           const auto poses = session->approachPreview(name);
           for (std::size_t i = 0; i < poses.size(); ++i) {
             const auto label = i + 1 == poses.size() ? "APPROACH MOTION PREVIEW " + name +
+              (session->usesOfflineApproachFootprint(name) ? " [offline footprint]" : "") +
               (session->approach_use_live_velocity ? " [live input]" : " [simulated velocity]") :
               "";
             draw(poses[i], session->baseFrame(), QColor(100, 175, 255), label, false, false,
@@ -343,12 +352,12 @@ void EditorDisplay::render()
            false, false, entry.second.stamp);
       }
     }
-    if (session->live.footprint && session->manual_footprint.empty()) {
-      draw(session->live.footprint->points, session->live.footprint->frame, QColor(180, 100, 240),
-        "ROBOT footprint", false, false, session->live.footprint->stamp);
+    if (session->show_footprint) {
+      if (const auto footprint = session->robotFootprint()) {
+        draw(footprint->points, footprint->frame, QColor(180, 100, 240),
+          "ROBOT footprint", false, false, footprint->stamp);
+      }
     }
-    draw(session->manual_footprint, session->baseFrame(), QColor(180, 100, 240),
-         "MANUAL footprint", false, false);
   } catch (const std::exception & e) {
     setStatus(Status::Error, "Geometry", e.what());
   }

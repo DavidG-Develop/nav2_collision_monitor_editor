@@ -1,10 +1,24 @@
 Panels:
 - Class: rviz_common/Displays
+  Help Height: 138
   Name: Displays
-- Class: nav2_collision_monitor_editor/EditorPanel
+  Property Tree Widget:
+    Expanded:
+    - /Global Options1
+    Splitter Ratio: 0.5
+  Tree Height: 681
+- ApproachLiveVelocity: false
+  ApproachPreview: true
+  AutomaticFootprint: true
+  Class: nav2_collision_monitor_editor/EditorPanel
+  Grid: 0.05
   Name: Collision Monitor Editor
   Node: /collision_monitor
+  Opacity: 0.25
+  RotateOrigin: false
   Session: collision-editor
+  ShowFootprint: true
+  Snap: true
 Visualization Manager:
   Class: ''
   Displays:
@@ -37,7 +51,7 @@ Visualization Manager:
   Enabled: true
   Global Options:
     Background Color: 38; 38; 38
-    Fixed Frame: base_footprint
+    Fixed Frame: base_link
     Frame Rate: 30
   Name: root
   Tools:
@@ -69,7 +83,14 @@ Visualization Manager:
       Y: 0
     Saved: null
 Window Geometry:
+  Collision Monitor Editor:
+    collapsed: false
+  Displays:
+    collapsed: false
+  Height: 2086
+  Hide Left Dock: false
+  Hide Right Dock: false
+  QMainWindow State: 000000ff00000000fd0000000100000000000002f300000794fc0200000002fb000000100044006900730070006c0061007900730100000069000003970000017800fffffffb000000300043006f006c006c006900730069006f006e0020004d006f006e00690074006f007200200045006400690074006f0072010000040c000003f10000019e00ffffff00000c010000079400000004000000040000000800000008fc0000000100000002000000010000000a0054006f006f006c00730100000000ffffffff0000000000000000
+  Width: 3840
   X: 0
   Y: 0
-  Width: 1400
-  Height: 900

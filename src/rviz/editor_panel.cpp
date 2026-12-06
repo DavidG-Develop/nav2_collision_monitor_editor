@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <cmath>
-#include <fstream>
 #include <regex>
 #include <sstream>
 
@@ -17,6 +16,7 @@
 #include "QFileDialog"
 #include "QFormLayout"
 #include "QHeaderView"
+#include "QInputDialog"
 #include "QLabel"
 #include "QLineEdit"
 #include "QAbstractItemView"
@@ -105,7 +105,7 @@ struct EditorPanel::Impl
   QTimer poll;
   QTabWidget *tabs;
   QComboBox *nodes, *sections, *footprint_topic;
-  QLineEdit *session_id, *name, *source_name;
+  QLineEdit *session_id, *name, *source_name, *footprint_frame;
   QLabel *status, *message, *configuration_status, *footprint_status;
   QDialog *zone_dialog, *node_dialog, *source_dialog, *live_dialog;
   QPlainTextEdit *connection_details;
@@ -117,7 +117,7 @@ struct EditorPanel::Impl
   VelocityWidget *velocity;
   QPlainTextEdit *live_text, *live_details, *diff, *raw, *manual_footprint;
   QTableWidget *overrides;
-  QCheckBox *snap, *origin, *live_enabled, *show_information;
+  QCheckBox *snap, *origin, *live_enabled, *show_information, *auto_footprint, *show_footprint;
   QLabel *validation_summary, *source_error, *zone_error;
   std::vector<ValidationResult> validation_results;
   QDoubleSpinBox *grid, *opacity;
@@ -129,8 +129,7 @@ struct EditorPanel::Impl
   bool refresh_queued{false}, want_draft_read{false}, find_node{true};
   bool preview_refresh_queued{false};
   std::size_t applied_revision{0};
-  QString pending_node{"/collision_monitor"}, initial_file, overlay_footprint_topic;
-  bool showing_approach_topic{false};
+  QString pending_node{"/collision_monitor"}, overlay_footprint_topic;
   std::string ui_configuration, ui_zone, ui_subpolygon;
 
   explicit Impl(EditorPanel *owner)
@@ -159,6 +158,7 @@ struct EditorPanel::Impl
     auto *vlayout = tab(tabs, "Velocity");
     vlayout->addWidget(velocity);
     sourceTab();
+    footprintTab();
     liveTab();
     QObject::connect(tabs, &QTabWidget::currentChanged, owner, [this](int index) {
         if (index == 2) {
@@ -516,7 +516,6 @@ struct EditorPanel::Impl
     editor_layout->addWidget(details, 1);
     auto *properties_layout = tab(details, "Properties");
     auto *geometry_layout = tab(details, "Geometry");
-    auto *footprint_layout = tab(details, "Footprint");
     auto *edit = new QComboBox(panel);
     edit->addItems({"Edit / drag vertices", "Create polygon: click, Enter to finish",
         "Move polygon", "Rotate polygon", "Resize circle: click radius"});
@@ -584,61 +583,6 @@ struct EditorPanel::Impl
       };
     geometry = new GeometryWidget(session, panel);
     geometry_layout->addWidget(geometry);
-    footprint_topic = new QComboBox(panel);
-    footprint_topic->setEditable(true);
-    footprint_topic->setObjectName("footprintTopic");
-    footprint_preview = new FootprintPreview(session, panel);
-    footprint_layout->addWidget(footprint_preview);
-    footprint_status = new QLabel(panel);
-    footprint_status->setWordWrap(true);
-    footprint_status->setSizePolicy(QSizePolicy::Preferred, QSizePolicy::Maximum);
-    footprint_layout->addWidget(footprint_status);
-    auto update_approach_topic = [this]() {
-        if (session->usesApproachFootprint(session->zone)) {
-          const auto topic = footprint_topic->currentText().trimmed().toStdString();
-          session->editZone("Edit approach footprint topic", [&](YAML::Node zone) {
-              setParameter(zone, "footprint_topic", YAML::Node(topic));
-          });
-        }
-      };
-    QObject::connect(footprint_topic->lineEdit(), &QLineEdit::editingFinished, panel,
-      update_approach_topic);
-    QObject::connect(footprint_topic, qOverload<int>(&QComboBox::activated), panel,
-      [update_approach_topic](int) {update_approach_topic();});
-    footprint_topic->setToolTip(
-        "Any PolygonStamped footprint topic, including local/global costmap published_footprint. "
-        "Use an absolute topic for remapped deployments.");
-    footprint_layout->addWidget(footprint_topic);
-    action(footprint_layout, "Overlay footprint topic", panel, [this]() {
-        if (session->usesApproachFootprint(session->zone)) {
-          const auto topic = footprint_topic->currentText().trimmed().toStdString();
-          session->editZone("Edit approach footprint topic", [&](YAML::Node zone) {
-            setParameter(zone, "footprint_topic", YAML::Node(topic));
-          });
-        } else if (ros) {
-          overlay_footprint_topic = footprint_topic->currentText().trimmed();
-          session->manual_footprint.clear();
-          footprint_preview->update();
-          ros->setFootprintTopic(overlay_footprint_topic.toStdString());
-        }
-    });
-    manual_footprint = new QPlainTextEdit(panel);
-    manual_footprint->setMaximumHeight(70);
-    manual_footprint->setPlaceholderText(
-        "Manual/YAML footprint: [[x,y], ...] or positive radius");
-    footprint_layout->addWidget(manual_footprint);
-    action(footprint_layout, "Overlay manual footprint", panel, [this]() {
-        guard([&]() {
-          auto value = YAML::Load(manual_footprint->toPlainText().toStdString());
-          session->manual_footprint =
-          value.IsScalar() ? regularPolygon(64, value.as<double>()) : readPoints(value);
-          footprint_preview->update();
-          session->notify();
-      });
-    });
-    action(footprint_layout, "Copy footprint into selected geometry", panel,
-      [this]() {guard([&]() {copyFootprint();});});
-    footprint_layout->addStretch();
     zone_error = new QLabel(zone_dialog);
     zone_error->setWordWrap(true);
     zone_error->setTextFormat(Qt::PlainText);
@@ -897,13 +841,13 @@ struct EditorPanel::Impl
       overrides->setItem(i, 1, new QTableWidgetItem());
     }
     overrides->setToolTip(
-        "Roles: input/output/state, zone:NAME, source:NAME. Empty topic uses loaded parameter. "
+        "Roles: input/output/state, zone:NAME. Empty topic uses loaded parameter. "
         "Read parameters before monitoring.");
     layout->addWidget(overrides);
     action(layout, "+ Topic override", panel, [this]() {
         int row = overrides->rowCount();
         overrides->insertRow(row);
-        overrides->setItem(row, 0, new QTableWidgetItem("source:NAME"));
+        overrides->setItem(row, 0, new QTableWidgetItem("zone:NAME"));
         overrides->setItem(row, 1, new QTableWidgetItem());
     });
     action(layout, "Use monitor topic overrides", panel, [this]() {
@@ -1076,32 +1020,152 @@ struct EditorPanel::Impl
       });
     });
   }
+  void footprintTab()
+  {
+    auto *layout = tab(tabs, "Footprint");
+    show_footprint = new QCheckBox("Show robot footprint in RViz", panel);
+    show_footprint->setObjectName("showRobotFootprint");
+    show_footprint->setChecked(true);
+    layout->addWidget(show_footprint);
+    QObject::connect(show_footprint, &QCheckBox::toggled, panel, [this](bool on) {
+        session->show_footprint = on;
+        session->notify();
+      });
+    footprint_preview = new FootprintPreview(session, panel);
+    layout->addWidget(footprint_preview);
+    footprint_status = new QLabel(panel);
+    footprint_status->setWordWrap(true);
+    layout->addWidget(footprint_status);
+    auto_footprint = new QCheckBox("Automatically use local costmap footprint", panel);
+    auto_footprint->setObjectName("automaticFootprint");
+    auto_footprint->setChecked(true);
+    layout->addWidget(auto_footprint);
+    footprint_topic = new QComboBox(panel);
+    footprint_topic->setEditable(true);
+    footprint_topic->setObjectName("footprintTopic");
+    footprint_topic->setToolTip("Select a PolygonStamped topic or type a remapped topic name.");
+    footprint_topic->setEnabled(false);
+    layout->addWidget(footprint_topic);
+    QObject::connect(auto_footprint, &QCheckBox::toggled, panel, [this](bool on) {
+        footprint_topic->setEnabled(!on);
+        if (on) {session->manual_footprint.clear();}
+        syncFootprint();
+        session->notify();
+      });
+    action(layout, "Use footprint topic", panel, [this]() {
+        auto_footprint->setChecked(false);
+        overlay_footprint_topic = footprint_topic->currentText().trimmed();
+        session->manual_footprint.clear();
+        session->live.footprint.reset();
+        syncFootprint();
+        session->notify();
+      });
+    manual_footprint = new QPlainTextEdit(panel);
+    manual_footprint->setObjectName("manualFootprint");
+    manual_footprint->setMaximumHeight(70);
+    manual_footprint->setPlaceholderText("[[x,y], ...] or radius in metres");
+    layout->addWidget(manual_footprint);
+    footprint_frame = new QLineEdit(panel);
+    footprint_frame->setObjectName("footprintFrame");
+    footprint_frame->setPlaceholderText("Footprint frame (empty = editor base frame)");
+    layout->addWidget(footprint_frame);
+    action(layout, "Use manual footprint", panel, [this]() {
+        guard([&]() {
+          useManualFootprint(readFootprint(YAML::Load(
+            manual_footprint->toPlainText().toStdString())));
+        });
+      })->setObjectName("useManualFootprint");
+    action(layout, "Load footprint from YAML…", panel, [this]() {
+        const auto filename = QFileDialog::getOpenFileName(panel, "Load costmap footprint", {},
+            "YAML (*.yaml *.yml);;All files (*)");
+        if (!filename.isEmpty()) {
+          guard([&]() {loadConfiguredFootprint(loadYaml(filename.toStdString()), true);});
+        }
+      });
+    action(layout, "Copy footprint into selected geometry", panel,
+      [this]() {guard([&]() {copyFootprint();});});
+    auto *hint = new QLabel("Reference overlay only. YAML/manual footprints use the configured "
+        "shape before costmap padding. Approach zones keep their own footprint_topic setting.");
+    hint->setWordWrap(true);
+    layout->addWidget(hint);
+    layout->addStretch();
+  }
+  void useManualFootprint(const Polygon & points)
+  {
+    auto_footprint->setChecked(false);
+    session->manual_footprint = points;
+    session->footprint_frame = footprint_frame->text().trimmed().toStdString();
+    session->live.footprint.reset();
+    overlay_footprint_topic.clear();
+    syncFootprint();
+    footprint_preview->update();
+    session->notify();
+  }
+  void loadConfiguredFootprint(Configuration config, bool choose)
+  {
+    QStringList names;
+    std::vector<KeyPath> candidates;
+    int local = -1;
+    for (const auto & section : config.sections()) {
+      config.select(section);
+      if (!parameter(config.parameters(), "footprint") &&
+        !parameter(config.parameters(), "robot_radius")) {continue;}
+      names << QString::fromStdString(config.sectionName());
+      candidates.push_back(section);
+      if (names.back().contains("/local_costmap/")) {
+        local = local == -1 ? static_cast<int>(candidates.size()) - 1 : -2;
+      }
+    }
+    if (candidates.empty()) {
+      if (choose) {throw std::runtime_error("No footprint or robot_radius in this parameter file");}
+      return;
+    }
+    int index = local >= 0 ? local : 0;
+    if (candidates.size() > 1) {
+      if (!choose && local < 0) {return;}
+      if (choose) {
+        bool ok;
+        const auto name = QInputDialog::getItem(panel, "Load footprint",
+            "Costmap parameter section",
+            names, index, false, &ok);
+        if (!ok) {return;}
+        index = names.indexOf(name);
+      }
+    }
+    config.select(candidates[index]);
+    const auto points = readFootprint(config.parameters());
+    manual_footprint->setPlainText(formatParameterValue(writePoints(points), "points"));
+    footprint_frame->setText(QString::fromStdString(stringValue(config.parameters(),
+        "robot_base_frame")));
+    useManualFootprint(points);
+  }
+  void syncFootprint()
+  {
+    if (auto_footprint->isChecked()) {
+      const auto topic = QString::fromStdString(session->localFootprintTopic());
+      if (topic != overlay_footprint_topic) {session->live.footprint.reset();}
+      overlay_footprint_topic = topic;
+      QSignalBlocker block(footprint_topic);
+      footprint_topic->setEditText(topic);
+    }
+    if (ros) {ros->setFootprintTopic(overlay_footprint_topic.toStdString());}
+    if (!session->manual_footprint.empty()) {
+      footprint_status->setText("Manual / YAML footprint · " +
+        QString::fromStdString(session->robotFootprint()->frame));
+    } else if (session->live.footprint) {
+      footprint_status->setText(overlay_footprint_topic + " · " +
+        QString::fromStdString(session->live.footprint->frame));
+    } else {
+      footprint_status->setText(overlay_footprint_topic.isEmpty() ?
+        "No local costmap footprint found. Choose a topic or load a footprint from YAML." :
+        "Waiting for PolygonStamped on " + overlay_footprint_topic);
+    }
+  }
   void syncApproachTopics()
   {
     const auto topics = session->approachFootprintTopics();
     if (ros) {
       ros->setApproachFootprintTopics(topics);
-    }
-    const auto selected = topics.find(session->zone);
-    if (selected != topics.end()) {
-      QSignalBlocker block(footprint_topic);
-      if (!showing_approach_topic) {
-        overlay_footprint_topic = footprint_topic->currentText();
-      }
-      if (!footprint_topic->lineEdit()->hasFocus()) {
-        footprint_topic->setEditText(QString::fromStdString(selected->second));
-      }
-      showing_approach_topic = true;
-      footprint_status->setText("Approach geometry follows this zone's configured footprint topic. "
-        "Coordinates are read-only; editing the topic changes only the local configuration.");
-    } else {
-      if (showing_approach_topic) {
-        QSignalBlocker block(footprint_topic);
-        footprint_topic->setEditText(overlay_footprint_topic);
-      }
-      showing_approach_topic = false;
-      footprint_status->setText(
-          "Optional robot footprint overlay. This does not change zone geometry.");
     }
   }
   void updateApproachGeometry()
@@ -1117,31 +1181,15 @@ struct EditorPanel::Impl
         continue;
       }
       const auto & footprint = received->second;
-      auto *context = panel->getDisplayContext();
-      Ogre::Vector3 base, source;
-      Ogre::Quaternion base_rotation, source_rotation;
-      if (!context || !context->getFrameManager()->getTransform(session->baseFrame(),
-          footprint.stamp, base, base_rotation) ||
-        !context->getFrameManager()->getTransform(footprint.frame, footprint.stamp,
-          source, source_rotation))
-      {
-        text = "Missing TF from " + footprint.frame + " to " + session->baseFrame();
-        continue;
+      try {
+        session->approach_geometry[entry.first] = session->inBaseFrame(footprint);
+        text = "Topic-driven approach footprint (read-only)";
+      } catch (const std::exception & e) {
+        text = e.what();
       }
-      auto & points = session->approach_geometry[entry.first];
-      for (const auto & point : footprint.points) {
-        const auto transformed = base_rotation.Inverse() *
-          (source + source_rotation * Ogre::Vector3(point.x, point.y, point.z) - base);
-        points.push_back({transformed.x, transformed.y, transformed.z});
-      }
-      text = "Topic-driven approach footprint (read-only)";
     }
-    if (session->usesApproachFootprint(session->zone)) {
-      const auto text = QString::fromStdString(session->approach_status[session->zone]);
-      footprint_status->setText(text);
-      if (geometry->isVisible()) {
-        geometry->refresh();
-      }
+    if (session->usesApproachFootprint(session->zone) && geometry->isVisible()) {
+      geometry->refresh();
     }
   }
   void refresh()
@@ -1360,6 +1408,7 @@ struct EditorPanel::Impl
         message->setText(
           "Imported. YAML comments/formatting/anchors are not preserved; values and "
           "unrelated sections are retained.");
+        loadConfiguredFootprint(next, false);
     });
   }
   void exportFile()
@@ -1553,9 +1602,13 @@ struct EditorPanel::Impl
         }
         syncApproachTopics();
         updateApproachGeometry();
-        if (footprint_preview->isVisible()) {footprint_preview->update();}
+        syncFootprint();
+        if (footprint_preview->isVisible()) {
+          refreshTopics();
+          footprint_preview->update();
+        }
         if (source_dialog->isVisible()) {refreshTopics();}
-        if (tabs->currentIndex() != 4 && !live_dialog->isVisible()) {
+        if (tabs->currentIndex() != 5 && !live_dialog->isVisible()) {
           return;
         }
         updateReadOnlyText(live_text, monitorStatusText(live, live_enabled->isChecked()));
@@ -1613,32 +1666,14 @@ struct EditorPanel::Impl
   }
   void copyFootprint()
   {
-    Polygon points = session->manual_footprint;
-    if (session->usesApproachFootprint(session->zone)) {
-      points = session->geometry();
-    } else if (points.empty() && session->live.footprint) {
-      auto *context = panel->getDisplayContext();
-      Ogre::Vector3 base, footprint;
-      Ogre::Quaternion bq, fq;
-      if (!context ||
-        !context->getFrameManager()->getTransform(session->baseFrame(),
-                                                    session->live.footprint->stamp, base, bq) ||
-        !context->getFrameManager()->getTransform(session->live.footprint->frame, footprint,
-                                                    fq))
-      {
-        throw std::runtime_error(
-            "Cannot copy footprint: missing transform into editor base frame");
-      }
-      points.clear();
-      for (auto point : session->live.footprint->points) {
-        const auto p =
-          bq.Inverse() * (footprint + fq * Ogre::Vector3(point.x, point.y, point.z) - base);
-        points.push_back({p.x, p.y});
-      }
+    if (session->zone.empty() || session->usesApproachFootprint(session->zone)) {
+      throw std::runtime_error("Select a static polygon or velocity range to copy the footprint");
     }
-    if (points.empty()) {
-      throw std::runtime_error("No footprint available; overlay a topic or manual polygon first");
+    const auto footprint = session->robotFootprint();
+    if (!footprint || footprint->points.empty()) {
+      throw std::runtime_error("Load a robot footprint or select its topic first");
     }
+    const auto points = session->inBaseFrame(*footprint);
     if (stringValue(session->zoneParameters(session->zone), "type") == "circle") {
       throw std::runtime_error(
           "Select a polygon/range to copy footprint vertices; use enclosing circle operation for "
@@ -1659,12 +1694,12 @@ void EditorPanel::onInitialize()
   }
   impl_->session->setParent(getDisplayContext());
   if (auto node = getDisplayContext()->getRosNodeAbstraction().lock()) {
-    impl_->ros = std::make_unique<RosInterface>(node->get_raw_node(), false);
+    impl_->ros = std::make_unique<RosInterface>(node->get_raw_node());
     impl_->ros->setMonitoringEnabled(impl_->live_enabled->isChecked());
     if (!impl_->pending_node.isEmpty()) {
       impl_->ros->selectNode(impl_->pending_node.toStdString());
     }
-    impl_->ros->setFootprintTopic(impl_->overlay_footprint_topic.toStdString());
+    impl_->syncFootprint();
     impl_->syncApproachTopics();
     for (int row = 0; row < impl_->overrides->rowCount(); ++row) {
       impl_->ros->setTopicOverride(impl_->overrides->item(row, 0)->text().toStdString(),
@@ -1675,27 +1710,20 @@ void EditorPanel::onInitialize()
 }
 void EditorPanel::save(rviz_common::Config config) const
 {
+  // Replace old panel payloads too, so re-saving an old RViz file removes embedded drafts.
+  config.setType(rviz_common::Config::Empty);
   rviz_common::Panel::save(config);
   auto & i = *impl_;
   config.mapSetValue("Session", i.session->id);
   config.mapSetValue("Node", i.nodes->currentText());
-  config.mapSetValue("Draft", QString::fromStdString(i.session->draft.serialize()));
-  config.mapSetValue("ExportBaseline",
-    QString::fromStdString(i.session->exportBaseline().serialize()));
-  config.mapSetValue("SelectedSection",
-      QString::fromStdString(emitYaml(YAML::Node(i.session->draft.selected()))));
   config.mapSetValue("Snap", i.session->snapping);
   config.mapSetValue("Grid", i.session->grid);
   config.mapSetValue("Opacity", i.session->opacity);
   config.mapSetValue("RotateOrigin", i.session->rotate_origin);
   config.mapSetValue("ApproachPreview", i.session->show_approach_preview);
   config.mapSetValue("ApproachLiveVelocity", i.session->approach_use_live_velocity);
-  config.mapSetValue("FootprintTopic", i.overlay_footprint_topic);
-  config.mapSetValue("ManualFootprint", i.manual_footprint->toPlainText());
-  auto colors = config.mapMakeChild("Colors");
-  for (const auto & color : i.session->colors) {
-    colors.mapSetValue(QString::fromStdString(color.first), color.second.name());
-  }
+  config.mapSetValue("AutomaticFootprint", i.auto_footprint->isChecked());
+  config.mapSetValue("ShowFootprint", i.session->show_footprint);
   auto remaps = config.mapMakeChild("TopicOverrides");
   for (int row = 0; row < i.overrides->rowCount(); ++row) {
     remaps.mapSetValue(i.overrides->item(row, 0)->text(), i.overrides->item(row, 1)->text());
@@ -1715,19 +1743,34 @@ void EditorPanel::load(const rviz_common::Config & config)
           i.session_id->setText(value);
         }
       }
-      if (config.mapGetString("Draft", &value)) {
-        const auto detected_target = i.session->draft.target;
-        i.session->draft = Configuration::parse(value.toStdString());
-        i.session->draft.target = detected_target;
-      }
-      if (config.mapGetString("SelectedSection", &value)) {
-        i.session->draft.select(YAML::Load(value.toStdString()).as<KeyPath>());
-      }
-      if (config.mapGetString("ExportBaseline", &value)) {
-        i.session->setExportBaseline(Configuration::parse(value.toStdString()));
-      } else {
-        i.session->rememberExportBaseline();
-      }
+      // A loaded RViz layout always starts a fresh editor, including legacy files with drafts.
+      i.zone_dialog->hide();
+      i.source_dialog->hide();
+      i.source_editing = false;
+      i.source_working.reset(YAML::Node(YAML::NodeType::Undefined));
+      i.source.clear();
+      i.want_draft_read = false;
+      i.session->cancelZoneEdit();
+      Configuration empty;
+      empty.target = i.session->draft.target;
+      i.session->draft = empty;
+      i.session->clearNodeOrigin();
+      i.session->rememberExportBaseline();
+      i.session->zone.clear();
+      i.session->subpolygon.clear();
+      i.session->vertex = -1;
+      i.session->velocity = {};
+      i.session->colors.clear();
+      i.session->approach_geometry.clear();
+      i.session->approach_status.clear();
+      i.session->manual_footprint.clear();
+      i.session->footprint_frame.clear();
+      i.session->live.footprint.reset();
+      i.overlay_footprint_topic.clear();
+      i.footprint_topic->setEditText({});
+      i.manual_footprint->clear();
+      i.footprint_frame->clear();
+      i.auto_footprint->setChecked(true);
       if (config.mapGetString("Node", &value)) {
         i.pending_node = value;
         i.nodes->setEditText(value);
@@ -1755,24 +1798,9 @@ void EditorPanel::load(const rviz_common::Config & config)
       if (config.mapGetBool("RotateOrigin", &on)) {
         i.origin->setChecked(on);
       }
-      if (config.mapGetString("FootprintTopic", &value)) {
-        i.overlay_footprint_topic = value;
-        i.footprint_topic->setEditText(value);
-        if (i.ros) {
-          i.ros->setFootprintTopic(value.toStdString());
-        }
-      }
-      if (config.mapGetString("ManualFootprint", &value)) {
-        i.manual_footprint->setPlainText(value);
-      }
-      auto colors = config.mapGetChild("Colors");
-      for (auto iter = colors.mapIterator(); iter.isValid(); iter.advance()) {
-        QString color;
-        if (iter.currentChild().getValue().isValid()) {
-          color = iter.currentChild().getValue().toString();
-          i.session->colors[iter.currentKey().toStdString()] = QColor(color);
-        }
-      }
+      if (config.mapGetBool("AutomaticFootprint", &on)) {i.auto_footprint->setChecked(on);}
+      if (config.mapGetBool("ShowFootprint", &on)) {i.show_footprint->setChecked(on);}
+      i.syncFootprint();
       auto remaps = config.mapGetChild("TopicOverrides");
       if (remaps.isValid()) {i.overrides->setRowCount(0);}
       for (auto iter = remaps.mapIterator(); iter.isValid(); iter.advance()) {
@@ -1787,6 +1815,7 @@ void EditorPanel::load(const rviz_common::Config & config)
         }
       }
       i.session->history.clear();
+      i.syncApproachTopics();
       i.session->notify();
   });
 }

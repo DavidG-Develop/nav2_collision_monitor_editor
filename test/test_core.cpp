@@ -393,6 +393,26 @@ TEST(Geometry, ApproachPreviewMatchesNav2DiscreteMotion)
   EXPECT_NEAR(curve.back()[0].x, 0, 1e-12);
   EXPECT_NEAR(curve.back()[0].y, 1, 1e-12);
 }
+TEST(Geometry, FootprintAcceptsCostmapParametersAndRejectsInvalidShapes)
+{
+  const auto parameters = YAML::Load(
+    "footprint: '[[0.4, 0.3], [0.4, -0.3], [-0.4, -0.3], [-0.4, 0.3]]'\n"
+    "robot_radius: 0.8\nfootprint_padding: 0.1\n");
+  const auto before = cm::emitYaml(parameters);
+  const auto polygon = cm::readFootprint(parameters);
+  ASSERT_EQ(polygon.size(), 4u);
+  EXPECT_DOUBLE_EQ(polygon.front().x, 0.4);  // Configured shape, without costmap padding.
+  EXPECT_EQ(cm::emitYaml(parameters), before);
+  EXPECT_EQ(cm::readFootprint(YAML::Load("0.35")).size(), 64u);
+  EXPECT_EQ(cm::readFootprint(YAML::Load("{footprint: ' [] ', robot_radius: 0.3}")).size(), 64u);
+  EXPECT_EQ(cm::readFootprint(YAML::Load("{robot_radius: 0.3}")).size(), 64u);
+  EXPECT_EQ(cm::readFootprint(YAML::Load("[[0,0], [1,0], [0,1]]")).size(), 3u);
+  for (const auto & invalid : {"{}", "[]", "0", "-1", ".nan", "[[0,0],[1,1]]",
+      "[[0,0],[1,1],[0,1],[1,0]]", "[[0,0],[.inf,0],[0,1]]"})
+  {
+    EXPECT_THROW(cm::readFootprint(YAML::Load(invalid)), std::exception) << invalid;
+  }
+}
 TEST(Geometry, ApproachPreviewIsBoundedAndDoesNotMutateFootprint)
 {
   const auto footprint = square();

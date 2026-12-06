@@ -42,7 +42,10 @@ Or add the plugins to an existing RViz session:
 - **Displays → Add:** `nav2_collision_monitor_editor/EditorDisplay`
 - **Tools → +:** `nav2_collision_monitor_editor/EditorTool`
 
-The editor starts with an empty draft. Choose how to load your configuration:
+The editor starts with an empty draft on every launch. RViz settings save panel
+preferences and connections; configurations and manual footprints are never stored
+or restored there. Use **Export** to save your work, then **Import** to reopen it.
+Choose how to load your configuration:
 
 - **From a file:** click **Import**, select your Collision Monitor YAML or full
   `nav2_params.yaml`, then select the monitor configuration if the file contains several.
@@ -58,8 +61,9 @@ editing a running node's configuration does not apply them to that node.
 
 Double-click a zone/source to edit its settings, then use **Save changes** or **Cancel**.
 Edit geometry in the
-viewport or coordinate table; undo/redo is available. Set `base_frame_id` and provide
-TF between that frame and RViz's fixed frame. For multiple panels, bind each Display
+viewport or coordinate table; undo/redo is available. Offline, set RViz's **Fixed Frame**
+to the configuration's `base_frame_id`; matching frames need no TF. Other fixed frames
+require TF to the configured base frame. For multiple panels, bind each Display
 and Tool to its panel's session ID, available in node settings.
 
 **Velocity** previews ordered velocity polygons and approach motion without publishing
@@ -70,6 +74,14 @@ and overlaps. **Zero all** resets the simulated velocity.
 monitor's last reported action and polygon; details contain velocities, topics and
 configuration differences. State reports are transition-based during command processing,
 so a quiet topic does not mean no zones match. Topic overrides support remapped interfaces.
+
+**Footprint** overlays the robot outline beside your zones. It automatically uses the
+selected monitor's local costmap `published_footprint`, or accepts another topic, a
+costmap YAML file, manual points or a radius. A full Nav2 YAML import also loads its
+local costmap footprint when unambiguous. File/manual outlines show the configured
+shape before costmap padding and are drawn locally without publishing to ROS.
+Offline approach zones reuse this outline for preview; their configured footprint
+topics stay unchanged.
 
 ## Export
 
@@ -87,5 +99,6 @@ to the running monitor; deploy through your normal launch/configuration workflow
 
 ## Contributions
 
-Include regression tests and the distributions actually tested.
+Include regression tests, reproduction steps and the distributions actually tested.
+Use native parameter YAML, preserve unknown values and keep editor connections passive.
 Licensed under [Apache 2.0](LICENSE).

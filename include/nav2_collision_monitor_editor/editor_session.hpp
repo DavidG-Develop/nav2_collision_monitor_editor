@@ -39,12 +39,13 @@ public:
   void loadNodeConfiguration(const Configuration & config, const std::string & node);
   void clearNodeOrigin();
   void rememberExportBaseline();
-  void setExportBaseline(const Configuration & config);
   const Configuration & exportBaseline() const;
   std::string configurationStatus() const;
   std::string geometryOrigin() const;
   std::string geometryOrigin(const std::string & name) const;
   bool usesApproachFootprint(const std::string & name) const;
+  bool usesOfflineApproachFootprint(const std::string & name) const;
+  Polygon approachFootprintGeometry(const std::string & name) const;
   std::map<std::string, std::string> approachFootprintTopics() const;
   std::vector<Polygon> approachPreview(const std::string & name) const;
   YAML::Node selectedGeometryNode() const;
@@ -52,6 +53,9 @@ public:
   void setGeometry(const Polygon & polygon);
   void setPreviewGeometry(std::optional<Polygon> polygon);
   std::string baseFrame() const;
+  std::string localFootprintTopic() const;
+  std::optional<LivePolygon> robotFootprint() const;
+  Polygon inBaseFrame(const LivePolygon & footprint) const;
   QColor zoneColor(const std::string & name) const;
   void notify();
   QString id;
@@ -71,6 +75,8 @@ public:
   std::map<std::string, std::optional<std::string>> previous_selection;
   std::map<std::string, QColor> colors;
   Polygon manual_footprint;
+  std::string footprint_frame;
+  bool show_footprint{true};
   std::map<std::string, Polygon> approach_geometry;
   std::map<std::string, std::string> approach_status;
   LiveSnapshot live;

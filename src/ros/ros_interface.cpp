@@ -2,12 +2,11 @@
 
 #include <algorithm>
 #include <atomic>
-#include <future>
+#include <chrono>
 #include <mutex>
 #include <thread>
 #include <utility>
 
-#include "geometry_msgs/msg/polygon_instance_stamped.hpp"
 #include "geometry_msgs/msg/polygon_stamped.hpp"
 #include "geometry_msgs/msg/twist.hpp"
 #include "geometry_msgs/msg/twist_stamped.hpp"
@@ -18,10 +17,6 @@
 #include "rcl_interfaces/srv/get_parameter_types.hpp"
 #include "rcl_interfaces/srv/list_parameters.hpp"
 #include "rclcpp/expand_topic_or_service_name.hpp"
-#include "sensor_msgs/msg/laser_scan.hpp"
-#include "sensor_msgs/msg/point_cloud2.hpp"
-#include "sensor_msgs/msg/range.hpp"
-#include "rosgraph_msgs/msg/clock.hpp"
 
 namespace nav2_collision_monitor_editor
 {
@@ -42,6 +37,17 @@ double age(Clock::time_point time)
 {
   return time == Clock::time_point{} ? -1 :
          std::chrono::duration<double>(Clock::now() - time).count();
+}
+LivePolygon polygonMessage(const geometry_msgs::msg::PolygonStamped & message)
+{
+  LivePolygon polygon;
+  polygon.frame = message.header.frame_id;
+  polygon.stamp = rclcpp::Time(message.header.stamp);
+  polygon.points.reserve(message.polygon.points.size());
+  for (const auto & point : message.polygon.points) {
+    polygon.points.push_back({point.x, point.y, point.z});
+  }
+  return polygon;
 }
 YAML::Node yamlValue(const rcl_interfaces::msg::ParameterValue & value)
 {
@@ -121,24 +127,17 @@ struct RosInterface::Impl
   std::vector<Pending> pending;
   std::vector<rclcpp::Client<List>::SharedPtr> probes;
   std::vector<rclcpp::SubscriptionBase::SharedPtr> subscriptions;
-  rclcpp::Subscription<geometry_msgs::msg::PolygonStamped>::SharedPtr footprint_subscription;
+  rclcpp::SubscriptionBase::SharedPtr footprint_subscription;
   std::string footprint_topic;
   std::map<std::string, std::string> desired_approach_topics, active_approach_topics;
   std::map<std::string, rclcpp::SubscriptionBase::SharedPtr> approach_subscriptions;
   std::size_t generation{0};
   bool reading{false}, lifecycle_pending{false};
   Clock::time_point graph_time{}, lifecycle_time{}, input_time{}, output_time{}, state_time{};
-  std::map<std::string, Clock::time_point> source_time, first_source_time;
-  std::map<std::string, double> source_timeout;
-  std::map<std::string, rclcpp::Time> source_stamp;
-  bool monitor_sim_time{false};
-  const bool source_diagnostics;
-  std::optional<rclcpp::Time> simulation_time;
-  rclcpp::Clock system_clock{RCL_SYSTEM_TIME};
   std::map<bool, rclcpp::SubscriptionBase::SharedPtr> velocity_subscriptions;
 
-  Impl(rclcpp::Node::SharedPtr n, bool diagnostics)
-  : node(std::move(n)), executor(executorOptions(node)), source_diagnostics(diagnostics)
+  explicit Impl(rclcpp::Node::SharedPtr n)
+  : node(std::move(n)), executor(executorOptions(node))
   {
     group = node->create_callback_group(rclcpp::CallbackGroupType::MutuallyExclusive, false);
     executor.add_callback_group(group, node->get_node_base_interface());
@@ -233,11 +232,6 @@ struct RosInterface::Impl
     get_client.reset();
     types_client.reset();
     state_client.reset();
-    source_time.clear();
-    first_source_time.clear();
-    source_timeout.clear();
-    source_stamp.clear();
-    simulation_time.reset();
     input_time = {};
     output_time = {};
     state_time = {};
@@ -460,41 +454,15 @@ struct RosInterface::Impl
     std::lock_guard<std::mutex> lock(mutex);
     (input ? live.input_type : live.output_type) = type;
   }
-  template<typename Message>
-  void sourceTopic(const std::string & name, const std::string & topic)
-  {
-    subscriptions.push_back(
-        subscribe<Message>(topic, [this, name](typename Message::ConstSharedPtr msg) {
-        const auto now = Clock::now();
-        std::lock_guard<std::mutex> lock(mutex);
-        auto & status = live.sources[name];
-        if (!status.messages) {
-          first_source_time[name] = now;
-        }
-        ++status.messages;
-        status.frame = msg->header.frame_id;
-        source_time[name] = now;
-        const double seconds =
-        std::chrono::duration<double>(now - first_source_time[name]).count();
-        status.hz = seconds > 0 && status.messages > 1 ? (status.messages - 1) / seconds : 0;
-        source_stamp[name] = rclcpp::Time(msg->header.stamp, RCL_ROS_TIME);
-        }));
-  }
   void monitor(const YAML::Node & p)
   {
     subscriptions.clear();
     velocity_subscriptions.clear();
-    source_stamp.clear();
-    simulation_time.reset();
     input_time = {}; output_time = {}; state_time = {};
-    source_time.clear();
-    first_source_time.clear();
-    source_timeout.clear();
     std::string target;
     {
       std::lock_guard<std::mutex> lock(mutex);
       target = live.node;
-      live.sources.clear();
       live.polygons.clear();
       live.input.reset();
       live.output.reset();
@@ -507,13 +475,6 @@ struct RosInterface::Impl
     }
     if (!monitoring_enabled || !p.IsMap()) {
       return;
-    }
-    monitor_sim_time = boolValue(p, "use_sim_time", false);
-    if (monitor_sim_time && source_diagnostics) {
-      subscriptions.push_back(subscribe<rosgraph_msgs::msg::Clock>("/clock",
-        [this](rosgraph_msgs::msg::Clock::ConstSharedPtr message) {
-          simulation_time = rclcpp::Time(message->clock, RCL_ROS_TIME);
-        }));
     }
     auto resolved = [&](const std::string & role, const std::string & fallback) {
         auto it = active_overrides.find(role);
@@ -551,40 +512,13 @@ struct RosInterface::Impl
       auto topic = resolved("zone:" + name, stringValue(zone, "polygon_pub_topic", name));
       subscriptions.push_back(subscribe<geometry_msgs::msg::PolygonStamped>(
           topic, [this, name](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
-            LivePolygon polygon;
-            polygon.frame = msg->header.frame_id;
-            polygon.stamp = rclcpp::Time(msg->header.stamp);
-            polygon.received = Clock::now();
-            for (const auto & p : msg->polygon.points) {
-              polygon.points.push_back({p.x, p.y, p.z});
-            }
+            auto polygon = polygonMessage(*msg);
             std::lock_guard<std::mutex> lock(mutex);
             live.polygons[name] = std::move(polygon);
           }));
     }
-    if (!source_diagnostics) {return;}
-    for (const auto & name : identifiers(p, "observation_sources")) {
-      auto source = parameter(p, name);
-      const auto type = stringValue(source, "type", "scan");
-      const auto topic = resolved("source:" + name, stringValue(source, "topic", "scan"));
-      {
-        std::lock_guard<std::mutex> lock(mutex);
-        live.sources[name].topic = topic;
-        live.sources[name].type = sourceMessageType(type);
-      }
-      source_timeout[name] =
-        numberValue(source, "source_timeout", numberValue(p, "source_timeout", 2.0));
-      if (type == "scan") {
-        sourceTopic<sensor_msgs::msg::LaserScan>(name, topic);
-      } else if (type == "pointcloud") {
-        sourceTopic<sensor_msgs::msg::PointCloud2>(name, topic);
-      } else if (type == "range") {
-        sourceTopic<sensor_msgs::msg::Range>(name, topic);
-      } else if (type == "polygon") {
-        sourceTopic<geometry_msgs::msg::PolygonInstanceStamped>(name, topic);
-      }
-    }
   }
+
   void footprint(const std::string & topic)
   {
     footprint_subscription.reset();
@@ -596,22 +530,13 @@ struct RosInterface::Impl
     if (topic.empty()) {
       return;
     }
-    rclcpp::SubscriptionOptions options;
-    options.callback_group = group;
-    footprint_subscription = node->create_subscription<geometry_msgs::msg::PolygonStamped>(
-        topic, rclcpp::SensorDataQoS(),
+    footprint_subscription = subscribe<geometry_msgs::msg::PolygonStamped>(
+        topic,
       [this](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
-        LivePolygon polygon;
-        polygon.frame = msg->header.frame_id;
-        polygon.stamp = rclcpp::Time(msg->header.stamp);
-        polygon.received = Clock::now();
-        for (const auto & p : msg->polygon.points) {
-          polygon.points.push_back({p.x, p.y, p.z});
-        }
+        auto polygon = polygonMessage(*msg);
         std::lock_guard<std::mutex> lock(mutex);
         live.footprint = std::move(polygon);
-        },
-        options);
+        });
   }
   void approachFootprints(const std::map<std::string, std::string> & topics)
   {
@@ -635,13 +560,7 @@ struct RosInterface::Impl
       const auto name = entry.first;
       approach_subscriptions[name] = subscribe<geometry_msgs::msg::PolygonStamped>(entry.second,
           [this, name](geometry_msgs::msg::PolygonStamped::ConstSharedPtr msg) {
-            LivePolygon polygon;
-            polygon.frame = msg->header.frame_id;
-            polygon.stamp = rclcpp::Time(msg->header.stamp);
-            polygon.received = Clock::now();
-            for (const auto & point : msg->polygon.points) {
-              polygon.points.push_back({point.x, point.y, point.z});
-            }
+            auto polygon = polygonMessage(*msg);
             std::lock_guard<std::mutex> lock(mutex);
             live.approach_footprints[name] = std::move(polygon);
         });
@@ -780,42 +699,6 @@ struct RosInterface::Impl
       live.input_publishers = publishers(live.input_topic, live.input_type);
       live.output_publishers = publishers(live.output_topic, live.output_type);
       live.state_publishers = publishers(live.state_topic, "nav2_msgs/msg/CollisionMonitorState");
-      const std::optional<double> now = monitor_sim_time ?
-        (simulation_time ? std::optional<double>(simulation_time->seconds()) : std::nullopt) :
-        std::optional<double>(system_clock.now().seconds());
-      live.clock_status = monitor_sim_time ?
-        (simulation_time ? "Monitor uses simulation time (/clock)" :
-        "Monitor uses simulation time; waiting for /clock") : "Monitor uses system time";
-      for (auto & entry : live.sources) {
-        auto & source = entry.second;
-        source.age = age(source_time[entry.first]);
-        source.publishers = node->count_publishers(source.topic);
-        const auto stamp = source_stamp.find(entry.first);
-        source.stamp_valid = now && stamp != source_stamp.end() && stamp->second.nanoseconds() != 0;
-        source.stamp_age = source.stamp_valid ? *now - stamp->second.seconds() : -1;
-        source.timeout_known = source_timeout[entry.first] == 0 || source.age < 0 ||
-          source.stamp_valid;
-        source.timed_out = source_timeout[entry.first] > 0 && source.timeout_known &&
-          (source.age<0 || source.stamp_age> source_timeout[entry.first]);
-        source.timing_status = source_timeout[entry.first] == 0 ? "Timeout disabled" :
-          !now ? "Cannot evaluate stamped age without the monitor clock" :
-          !source.stamp_valid ? "No usable sensor timestamp" :
-          std::abs(source.stamp_age) >
-          86400 ? "Timestamp differs greatly from monitor time; check clocks" :
-          source.stamp_age < 0 ? "Timestamp is ahead of monitor time" : "";
-        const auto endpoints = node->get_publishers_info_by_topic(source.topic);
-        source.qos = "subscriber best_effort/volatile; publishers:";
-        for (const auto & endpoint : endpoints) {
-          source.qos +=
-            endpoint.qos_profile().reliability() == rclcpp::ReliabilityPolicy::Reliable ?
-            " reliable" :
-            " best_effort";
-          source.qos +=
-            endpoint.qos_profile().durability() == rclcpp::DurabilityPolicy::TransientLocal ?
-            "/transient_local" :
-            "/volatile";
-        }
-      }
     } catch (const std::exception & e) {
       std::lock_guard<std::mutex> lock(mutex);
       live.status = e.what();
@@ -823,8 +706,8 @@ struct RosInterface::Impl
   }
 };
 
-RosInterface::RosInterface(rclcpp::Node::SharedPtr node, bool source_diagnostics)
-: impl_(std::make_unique<Impl>(std::move(node), source_diagnostics)) {}
+RosInterface::RosInterface(rclcpp::Node::SharedPtr node)
+: impl_(std::make_unique<Impl>(std::move(node))) {}
 RosInterface::~RosInterface() = default;
 void RosInterface::selectNode(const std::string & name)
 {
@@ -923,17 +806,6 @@ std::vector<ValidationResult> validateConnected(
           found->second.end();
         if (!compatible) {
           warn(name + ".topic", "Graph topic type is incompatible with the configured source");
-        }
-      }
-      const auto status = live.sources.find(name);
-      if (status != live.sources.end()) {
-        if (!status->second.frame.empty() && !status->second.tf_available) {
-          warn(name + ".topic",
-               "Latest transform from sensor to editor base frame is unavailable");
-        }
-        if (status->second.timed_out) {
-          warn(name + ".source_timeout",
-               "Independent source timing check reports expired or unreceived data");
         }
       }
     }

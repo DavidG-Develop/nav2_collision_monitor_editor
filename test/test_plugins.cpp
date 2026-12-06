@@ -18,6 +18,8 @@
 #include "QFileDialog"
 #include "QMessageBox"
 #include "QTimer"
+#include "QTabWidget"
+#include "QTemporaryFile"
 #include "QSlider"
 #include "nav2_collision_monitor_editor/editor_widgets.hpp"
 #include "nav2_collision_monitor_editor/polygon_geometry.hpp"
@@ -47,6 +49,7 @@ TEST(Plugins, LoadAndDestroyRepeatedly)
     ASSERT_NE(panel, nullptr);
     ASSERT_NE(display, nullptr);
     ASSERT_NE(tool, nullptr);
+    panel->setClassId("nav2_collision_monitor_editor/EditorPanel");
     auto *node_name = panel->findChild<QComboBox *>("monitorNode");
     ASSERT_NE(node_name, nullptr);
     EXPECT_EQ(node_name->currentText(), "/collision_monitor");
@@ -131,6 +134,134 @@ TEST(Plugins, LoadAndDestroyRepeatedly)
       }
       auto *session = panel->findChild<cm::EditorSession *>();
       ASSERT_NE(session, nullptr);
+      {
+        auto *automatic = panel->findChild<QCheckBox *>("automaticFootprint");
+        auto *show = panel->findChild<QCheckBox *>("showRobotFootprint");
+        auto *topic = panel->findChild<QComboBox *>("footprintTopic");
+        auto *manual = panel->findChild<QPlainTextEdit *>("manualFootprint");
+        auto *frame = panel->findChild<QLineEdit *>("footprintFrame");
+        auto *use = panel->findChild<QPushButton *>("useManualFootprint");
+        ASSERT_NE(automatic, nullptr); ASSERT_NE(show, nullptr); ASSERT_NE(topic, nullptr);
+        ASSERT_NE(manual, nullptr); ASSERT_NE(frame, nullptr); ASSERT_NE(use, nullptr);
+        EXPECT_TRUE(automatic->isChecked());
+        EXPECT_TRUE(show->isChecked());
+        EXPECT_FALSE(topic->isEnabled());
+        const auto before = session->draft.serialize();
+        manual->setPlainText("[[0.4,0.3],[0.4,-0.3],[-0.4,-0.3],[-0.4,0.3]]");
+        frame->setText("robot_base");
+        use->click(); app.processEvents();
+        EXPECT_FALSE(automatic->isChecked());
+        ASSERT_TRUE(session->robotFootprint());
+        EXPECT_EQ(session->robotFootprint()->frame, "robot_base");
+        EXPECT_EQ(session->manual_footprint.size(), 4u);
+        EXPECT_EQ(session->draft.serialize(), before);
+        show->setChecked(false);
+        EXPECT_FALSE(session->show_footprint);
+        manual->setPlainText("-1");
+        use->click();
+        EXPECT_EQ(session->manual_footprint.size(), 4u);
+        // Saving RViz preferences never embeds footprint input or geometry.
+        rviz_common::Config saved;
+        saved.mapSetValue("Class", "nav2_collision_monitor_editor/EditorPanel");
+        saved.mapSetValue("Draft", "legacy configuration");
+        saved.mapSetValue("ManualFootprint", manual->toPlainText());
+        saved.mapSetValue("FootprintGeometry", "legacy footprint");
+        panel->save(saved);
+        for (const auto & key : {"Draft", "ExportBaseline", "SelectedSection", "ManualFootprint",
+            "ManualFootprintActive", "FootprintGeometry", "FootprintTopic", "FootprintFrame",
+            "AppliedFootprintFrame", "Colors"})
+        {
+          EXPECT_FALSE(saved.mapGetChild(key).isValid()) << key;
+        }
+        EXPECT_EQ(session->manual_footprint.size(), 4u);  // Saving does not discard current work.
+        panel->load(saved); app.processEvents();
+        EXPECT_TRUE(session->manual_footprint.empty());
+        EXPECT_TRUE(manual->toPlainText().isEmpty());
+        EXPECT_TRUE(frame->text().isEmpty());
+        EXPECT_TRUE(topic->currentText().isEmpty());
+        EXPECT_FALSE(session->show_footprint);  // Display preferences still persist.
+        EXPECT_FALSE(automatic->isChecked());
+        QString plugin_class;
+        ASSERT_TRUE(saved.mapGetString("Class", &plugin_class));
+        EXPECT_EQ(plugin_class, "nav2_collision_monitor_editor/EditorPanel");
+        show->setChecked(true);
+        automatic->setChecked(true);
+        // Importing a full Nav2 file prefers its local costmap over the global costmap.
+        QTemporaryFile yaml;
+        ASSERT_TRUE(yaml.open());
+        yaml.write(
+          "collision_monitor:\n  ros__parameters:\n    base_frame_id: base_link\n"
+          "    polygons: [Approach]\n    observation_sources: []\n"
+          "    Approach: {type: polygon, action_type: approach, "
+          "footprint_topic: local_costmap/published_footprint}\n"
+          "local_costmap:\n  local_costmap:\n    ros__parameters: "
+          "{robot_radius: 0.35, robot_base_frame: base_link, "
+          "footprint: '[[0.3400000000123456, 0.28999999999999998], "
+          "[0.34, -0.29], [-0.34, -0.29], [-0.34, 0.29]]'}\n"
+          "global_costmap:\n  global_costmap:\n    ros__parameters: {robot_radius: 0.7}\n");
+        yaml.flush();
+        QTimer::singleShot(0, &app, [&]() {
+            auto *dialog = qobject_cast<QFileDialog *>(QApplication::activeModalWidget());
+            if (dialog) {
+              dialog->selectFile(yaml.fileName());
+              QMetaObject::invokeMethod(dialog, "accept");
+            }
+        });
+        for (auto *button : panel->findChildren<QPushButton *>()) {
+          if (button->text() == "Import") {button->click(); break;}
+        }
+        app.processEvents();
+        ASSERT_EQ(session->manual_footprint.size(), 4u);
+        EXPECT_DOUBLE_EQ(session->manual_footprint.front().x, 0.3400000000123456);
+        EXPECT_EQ(manual->toPlainText(),
+          "[[0.34, 0.29], [0.34, -0.29], [-0.34, -0.29], [-0.34, 0.29]]");
+        EXPECT_EQ(session->robotFootprint()->frame, "base_link");
+        EXPECT_FALSE(automatic->isChecked());
+        EXPECT_FALSE(cm::parameter(session->draft.parameters(), "footprint"));
+        EXPECT_TRUE(session->usesOfflineApproachFootprint("Approach"));
+        EXPECT_EQ(session->geometry().size(), 4u);
+        auto *coordinates = panel->findChild<QTableWidget *>("geometryTable");
+        ASSERT_NE(coordinates, nullptr);
+        EXPECT_EQ(coordinates->rowCount(), 4);
+        EXPECT_EQ(coordinates->editTriggers(), QAbstractItemView::NoEditTriggers);
+        EXPECT_FALSE(cm::parameter(session->draft.parameters(), "Approach.points"));
+        // Loading old RViz settings must ignore drafts, baselines, selections and footprints.
+        const auto current = session->draft.serialize();
+        const auto target = session->draft.target;
+        rviz_common::Config legacy;
+        panel->save(legacy);
+        EXPECT_EQ(session->draft.serialize(), current);
+        EXPECT_DOUBLE_EQ(session->manual_footprint.front().x, 0.3400000000123456);
+        legacy.mapSetValue("Draft", QString::fromStdString(current));
+        legacy.mapSetValue("ExportBaseline", "invalid old YAML is ignored too");
+        legacy.mapSetValue("SelectedSection", "[old, section, ros__parameters]");
+        legacy.mapSetValue("ManualFootprint", manual->toPlainText());
+        legacy.mapSetValue("ManualFootprintActive", true);
+        legacy.mapSetValue("FootprintGeometry", "[[0,0],[1,0],[0,1]]");
+        legacy.mapSetValue("AppliedFootprintFrame", "base_link");
+        legacy.mapSetValue("FootprintFrame", "base_link");
+        legacy.mapSetValue("FootprintTopic", "/old_robot/footprint");
+        panel->load(legacy); app.processEvents();
+        EXPECT_TRUE(cm::identifiers(session->draft.parameters(), "polygons").empty());
+        EXPECT_TRUE(cm::identifiers(session->draft.parameters(), "observation_sources").empty());
+        EXPECT_EQ(session->draft.target, target);
+        EXPECT_EQ(session->exportBaseline().serialize(), session->draft.serialize());
+        EXPECT_EQ(session->history.count(), 0);
+        EXPECT_TRUE(session->history.isClean());
+        EXPECT_EQ(session->geometryOrigin(), "LOCAL");
+        EXPECT_TRUE(session->manual_footprint.empty());
+        EXPECT_TRUE(manual->toPlainText().isEmpty());
+        EXPECT_TRUE(frame->text().isEmpty());
+        EXPECT_TRUE(topic->currentText().isEmpty());
+        EXPECT_TRUE(session->zone.empty());
+        EXPECT_TRUE(session->approach_geometry.empty());
+        // Re-saving a legacy config strips its embedded data as well.
+        panel->save(legacy);
+        EXPECT_FALSE(legacy.mapGetChild("Draft").isValid());
+        EXPECT_FALSE(legacy.mapGetChild("FootprintGeometry").isValid());
+        // Restore the empty draft before the existing editing checks.
+        panel->load(config); app.processEvents();
+      }
       {
         cm::EditorSession preview_session(nullptr, "vy_test");
         preview_session.zone = "VelocityZone";
@@ -553,7 +684,7 @@ TEST(Session, MonitorStatusShowsOnlyReportedActionAndPolygon)
 {
   cm::LiveSnapshot live;
   live.lifecycle = "active";
-  live.sources["sensor_diagnostic"].topic = "/scan";
+  live.topics["/scan"] = {"sensor_msgs/msg/LaserScan"};
   auto waiting = cm::monitorStatusText(live, true);
   EXPECT_TRUE(waiting.contains("No report received"));
   EXPECT_FALSE(waiting.contains("sensor_diagnostic"));
@@ -619,4 +750,83 @@ TEST(Session, PendingVelocityRangeRenameCommitsToSameZone)
   EXPECT_EQ(session.subpolygon, "New");
   EXPECT_EQ(cm::identifiers(session.zoneParameters("Zone"), "velocity_polygons"),
     std::vector<std::string>{"New"});
+}
+
+TEST(Session, RobotFootprintUsesMonitorNamespaceAndIsIndependentOfZoneSelection)
+{
+  cm::EditorSession session(nullptr, "footprint_reference");
+  session.live.node = "/robot/collision_monitor";
+  session.live.topics["/other/local_costmap/published_footprint"] =
+  {"geometry_msgs/msg/PolygonStamped"};
+  EXPECT_TRUE(session.localFootprintTopic().empty());
+  session.live.topics["/robot/local_costmap/published_footprint"] =
+  {"geometry_msgs/msg/Polygon"};
+  EXPECT_TRUE(session.localFootprintTopic().empty());
+  session.live.topics["/robot/local_costmap/published_footprint"] =
+  {"geometry_msgs/msg/PolygonStamped"};
+  EXPECT_EQ(session.localFootprintTopic(), "/robot/local_costmap/published_footprint");
+  session.live.footprint = cm::LivePolygon{{{0, 0}, {1, 0}, {0, 1}}, "odom"};
+  ASSERT_TRUE(session.robotFootprint());
+  EXPECT_EQ(session.robotFootprint()->frame, "odom");
+  session.manual_footprint = cm::readFootprint(YAML::Load("0.3"));
+  session.zone = "Approach";
+  cm::setParameter(session.draft.parameters(), "Approach.type", YAML::Node("polygon"));
+  cm::setParameter(session.draft.parameters(), "Approach.action_type", YAML::Node("approach"));
+  EXPECT_EQ(session.robotFootprint()->points.size(), 64u);
+  EXPECT_EQ(session.robotFootprint()->frame, session.baseFrame());
+  EXPECT_EQ(session.inBaseFrame(*session.robotFootprint()).size(), 64u);
+  session.footprint_frame = "custom_base";
+  EXPECT_EQ(session.robotFootprint()->frame, "custom_base");
+  EXPECT_THROW(session.inBaseFrame(*session.robotFootprint()), std::runtime_error);
+}
+
+TEST(Session, OfflineApproachUsesReferenceWithoutChangingTopicsOrLiveGeometry)
+{
+  cm::EditorSession session(nullptr, "offline_approach");
+  session.draft = cm::Configuration::parse(
+    "monitor:\n  ros__parameters:\n    base_frame_id: base_link\n"
+    "    polygons: [Static, First, Second]\n"
+    "    Static: {type: circle, action_type: stop, radius: 0.5}\n"
+    "    First: {type: polygon, action_type: approach, footprint_topic: /first, "
+    "time_before_collision: 0.5, simulation_time_step: 0.25}\n"
+    "    Second: {type: polygon, action_type: approach, footprint_topic: /second, "
+    "time_before_collision: 1.0, simulation_time_step: 0.25}\n");
+  const auto before = session.draft.serialize();
+  session.velocity = {1, 0, 0};
+  EXPECT_FALSE(session.usesOfflineApproachFootprint("First"));
+  EXPECT_TRUE(session.approachPreview("First").empty());
+  session.manual_footprint = {{0.4, 0.3}, {0.4, -0.3}, {-0.4, -0.3}, {-0.4, 0.3}};
+  session.footprint_frame = "base_link";
+  for (const std::string selected : {"Static", "First", "Second", ""}) {
+    session.zone = selected;
+    EXPECT_TRUE(session.usesOfflineApproachFootprint("First"));
+    EXPECT_TRUE(session.usesOfflineApproachFootprint("Second"));
+    EXPECT_FALSE(session.usesOfflineApproachFootprint("Static"));
+    const auto first = session.approachPreview("First");
+    const auto second = session.approachPreview("Second");
+    ASSERT_FALSE(first.empty()); ASSERT_FALSE(second.empty());
+    EXPECT_NEAR(first.back().front().x, 1.15, 1e-12);
+    EXPECT_NEAR(second.back().front().x, 1.65, 1e-12);
+  }
+  session.zone = "First";
+  EXPECT_EQ(session.geometry().size(), 4u);
+  // Received geometry wins even when the monitor itself is not connected.
+  session.approach_geometry["First"] = {{1, 0}, {2, 0}, {2, 1}, {1, 1}};
+  EXPECT_FALSE(session.usesOfflineApproachFootprint("First"));
+  EXPECT_DOUBLE_EQ(session.geometry().front().x, 1);
+  // A connected monitor with a missing footprint must remain visibly waiting.
+  session.live.connected = true;
+  EXPECT_FALSE(session.usesOfflineApproachFootprint("Second"));
+  EXPECT_TRUE(session.approachPreview("Second").empty());
+  session.live.connected = false;
+  session.live.approach_footprints["Second"] = cm::LivePolygon{{}, "missing_tf"};
+  EXPECT_FALSE(session.usesOfflineApproachFootprint("Second"));
+  EXPECT_TRUE(session.approachPreview("Second").empty());
+  session.live.approach_footprints.clear();
+  session.footprint_frame = "different_base";
+  EXPECT_THROW(session.approachPreview("Second"), std::runtime_error);
+  EXPECT_EQ(session.draft.serialize(), before);
+  EXPECT_EQ(session.history.count(), 0);
+  EXPECT_EQ(session.approachFootprintTopics().at("First"), "/first");
+  EXPECT_EQ(session.approachFootprintTopics().at("Second"), "/second");
 }
